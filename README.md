@@ -91,10 +91,13 @@ word — `%c%i %w %h` gives `83- 21.5W 1.7h`.
 `src_fmt`: `%n` the cell's name, `%w` the workspaces, `%c` the count.
 
 **vcam** is the virtual webcam that loops your camera through a filter and
-overlay chain. swbr asks its socket — `sock=`, else `$VCAM_SOCK`, else
-`/tmp/vcam.sock` — rather than running `vcam-ctl` on a timer, so whether it
-is up, what it is sharing and whether it is recording are facts. The cell is
-not there at all while vcam is not running: no empty box, nothing.
+overlay chain. swbr speaks vcam's control protocol itself on its socket —
+`sock=`, else `$VCAM_SOCK`, else `/tmp/vcam.sock` — rather than running
+`vcam-ctl` on a timer, so whether it is up, what it is sharing, where the
+webcam sits and whether it is recording are facts. One round trip a tick
+carries the menu's commands and reads the new state back, so the menu
+redraws from what vcam says it did. The cell is not there at all while vcam
+is not running: no empty box, nothing.
 
 If it never appears, `swbr --probe` says which socket it tried and what the
 answer was:
@@ -122,25 +125,30 @@ Clicking it opens a menu in the panel under the bar:
 
 | Row | |
 |---|---|
-| share a region… / stop sharing the region | pick it with slurp |
-| share screen DP-1 / stop sharing DP-1 | one row per monitor, named from sway |
-| stop sharing everything | only for shares none of those rows covers |
-| show the webcam / webcam off | the webcam overlay on top of the share |
+| share a region… / stop sharing the region | picked with slurp |
+| share screen DP-1 / stop sharing DP-1 | one row per monitor, from vcam's own list |
+| show the webcam / webcam off | the picture-in-picture over the share |
 | webcam: top right → bottom right | moves it on, round the six positions |
+| camera: 1280x720 → 640x480 @30 | the camera's own size, a step at a time |
 | record the loopback / stop recording | |
 
-Each row is a toggle: a share swbr started gets an overlay id of its own —
-the monitor's name, or `region` — so the row that started it is the row that
-stops it. Only what makes sense for the state it is in is offered.
+Each row is a toggle against what vcam reports, so the monitor already
+shared is the one offering to stop. Only what makes sense for the state it
+is in is offered — no webcam position without a webcam, no camera row when
+there is only one size.
+
+The camera row changes what the camera sends, not what apps see: the output
+size is fixed when vcam starts, because the apps reading the loopback depend
+on it. A smaller camera mode is softer but cheaper on USB and CPU.
 
 The menu stays open and follows along while you work through it, because
 setting a share up is usually several of these in a row: press the position
 row five times and the webcam walks round the frame, the label saying where
 it is and where it is going next.
 
-The menu runs `vcam-ctl` for the doing — picking a region needs slurp, and
-sharing a whole monitor needs geometry and down-scaling it already gets
-right. `src_path=` points at it if it is not on `$PATH`.
+Two rows cannot go down the socket and shell out instead: picking a region
+needs `slurp`, and recording is `vcam-ctl`'s business. `src_path=` points at
+`vcam-ctl` if it is not on `$PATH`.
 
 ## Folded
 

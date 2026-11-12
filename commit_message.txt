@@ -1,23 +1,34 @@
-swbr: the vcam menu follows along, and its share rows toggle
+swbr: talk to vcam's control API, and offer the camera's resolution
 
-Cycling the webcam position needed the menu closed and reopened between
-every step. The menu was only rebuilt when a crude bitmask of the vcam state
-changed — running, recording, how many shares, webcam present — and moving
-an overlay changes none of those. So the row went on offering the move it
-had already made, and pressing it again sent the same command. The change
-check is a digest of everything the cell and the menu are drawn from now,
-overlay rectangles included, so the row updates in place and five presses
-walk the webcam round the frame.
+vcam has a proper control protocol now — status in one line, monitors,
+capture formats, share and cam commands — so the cell stops reverse
+engineering state out of an overlay list and asks for it.
 
-The share rows are toggles. A share swbr starts gets an overlay id of its
-own — the monitor's name, or "region" — so the row that started it is the
-row that stops it: "share screen DP-1" becomes "stop sharing DP-1". The
-separate stop row is gone; one remains for shares none of those rows
-covers, started from the command line or elsewhere.
+What that replaces:
 
-The cell is blue in the advanced example — its own colour beside docker's
-green and the clock's cyan — and so is the running lamp on the strip. The
-recording lamp stays red.
+  - `list` parsing and guessing the webcam's corner from its pixel
+    rectangle. `status` says cam_pos outright, and share_monitor names the
+    monitor being shared, so the -i trick that made shares identifiable is
+    gone.
+  - sway's output list. vcam's own `monitors` is what `share start` takes,
+    which is the list that can actually be shared.
+  - vcam-ctl for most of the doing. Sharing, the webcam and the camera mode
+    go down the socket, in the same round trip that reads the new state
+    back, so the menu redraws from what vcam says it did rather than from
+    what we hoped. Two rows still shell out: picking a region needs slurp,
+    and recording is vcam-ctl's business.
+
+New row: the camera's resolution, stepped a size at a time, built from
+`capture formats` for the format in use and deduplicated by size so a
+camera with thirty near-identical modes offers three or four real choices.
+It changes what the camera sends, not what apps see — the output size is
+fixed at vcam's startup, because the loopback's readers depend on it.
+
+One round trip is now
+
+    [a command from the menu] # status # monitors # capture formats # quit
+
+with `#` marking the end of each reply, as the API describes.
 
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01SuAfijAAYjLpcVwhCq3AF4

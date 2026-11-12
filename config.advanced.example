@@ -235,15 +235,19 @@ cell=vcam
 vcam.source=vcam   # /tmp/vcam.sock, or $VCAM_SOCK, or vcam.sock= below.
                    # `swbr --probe` prints the one it tried and the answer
 # vcam.sock=/tmp/vcam.sock       # if yours is somewhere else
-# vcam.src_path=vcam-ctl         # if it is not on $PATH
+# vcam.src_path=vcam-ctl         # for the two rows that shell out: picking
+                   # a region (slurp) and recording. Everything else goes
+                   # down the socket
 vcam.color=60A5FA        # blue, so it reads as its own thing beside the
                    # green of docker and the cyan of the clock
 vcam.slim_color=60A5FA   # the running lamp on the folded strip
 vcam.slim_color2=E03A3A  # the recording one beside it, red whatever the cell is
-                   # Clicking the cell opens the menu: share a region, share
-                   # a monitor by name, stop sharing, show and move the
-                   # webcam overlay, start and stop recording. Only the rows
-                   # that make sense for what it is doing are offered.
+                   # Clicking the cell opens the menu: share a region or a
+                   # monitor by name, stop sharing, show and move the webcam
+                   # picture-in-picture, step the camera's resolution, start
+                   # and stop recording. Only the rows that make sense for
+                   # what it is doing are offered, and each one is a toggle
+                   # against what vcam reports.
 
 # --- clock -----------------------------------------------------------------
 cell=clock

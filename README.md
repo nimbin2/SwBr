@@ -272,12 +272,23 @@ The lines arrive on the bar's own fifo, one per message:
 
 ```
 alert: battery 20 % -- 1:05 left
-critical: battery 1 % -- hibernate in 60 s, plug in to stop
+critical: battery 3 % -- hibernate in 59 s, plug in to stop
+critical: battery 2 % -- hibernate in 54 s, plug in to stop
+critical: battery 2 % -- hibernate now
 info: battery charging -- hibernate called off
 ```
 
 `alert:` shows as a warning, `critical:` as an error, `info:` as info. The
-first two also play the tone. Preview one without waiting for a flat battery:
+first two also play the tone.
+
+The countdown repeats its line every few seconds, and the wait is shorter
+under a heavy draw. Each line replaces the one before it, so it reads as one
+message counting down rather than a stack of them. The tone does not repeat
+with it: `alert_repeat_s` (30) is the quiet between two tones, which makes a
+minute-long countdown sound twice. Worse news — `alert:` becoming
+`critical:` — always sounds at once, whatever the quiet period.
+
+Preview a line without waiting for a flat battery:
 
 ```sh
 printf 'critical: battery 1 %% -- hibernate in 60 s, plug in to stop\n' > "$XDG_RUNTIME_DIR/swbr.fifo"
@@ -296,6 +307,7 @@ alert_tone=250        # Hz, 0 = silent
 alert_ms=1050
 alert_beeps=2         # critical: adds three and lengthens them
 alert_gain=35         # how loud the tone itself is, percent
+alert_repeat_s=30     # quiet between two tones, 0 = every line
 alert_play=aplay -q -f cd -
 ```
 

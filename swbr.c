@@ -73,7 +73,7 @@
 #include "sw_theme.h"
 
 #define APP_ID          "swbr"
-#define SWBR_VERSION  "0.14.0"
+#define SWBR_VERSION  "0.14.1"
 #ifndef SWBR_BUILD                 /* set by the Makefile: md5 of this file */
 #define SWBR_BUILD "unknown"
 #endif
@@ -1520,6 +1520,7 @@ typedef struct {
      * the line and makes the noise. */
     char alert_play[128];
     int  alert_tone, alert_ms, alert_beeps, alert_gain;
+    int  alert_repeat_s;        /* least quiet between two tones */
     int  alert_vol_min;          /* lift the mixer to this for the alert */
     char alert_vol_get[160], alert_vol_set[160];
     int  redraw_ms;              /* cell updates are held this long and
@@ -1610,6 +1611,7 @@ static void config_defaults(Config *c)
     c->alert_ms = 1050;
     c->alert_beeps = 2;
     c->alert_gain = 35;
+    c->alert_repeat_s = 30;      /* a countdown repeats; a klaxon is not help */
     c->alert_vol_min = 0;        /* nobody's mixer is touched unless asked */
     str_set(c->alert_play, sizeof(c->alert_play), "aplay -q -f cd -");
     str_set(c->alert_vol_get, sizeof(c->alert_vol_get),
@@ -1739,6 +1741,7 @@ static void cell_set(Config *c, const char *name, const char *k, const char *v)
     else if (!strcmp(k, "alert_ms")) c->alert_ms = atoi(v);
     else if (!strcmp(k, "alert_beeps")) c->alert_beeps = atoi(v);
     else if (!strcmp(k, "alert_gain")) c->alert_gain = atoi(v);
+    else if (!strcmp(k, "alert_repeat_s")) c->alert_repeat_s = atoi(v);
     else if (!strcmp(k, "alert_vol_min")) c->alert_vol_min = atoi(v);
     else if (!strcmp(k, "alert_vol_get")) str_set(c->alert_vol_get, sizeof(c->alert_vol_get), v);
     else if (!strcmp(k, "alert_vol_set")) str_set(c->alert_vol_set, sizeof(c->alert_vol_set), v);
@@ -3727,10 +3730,42 @@ static void alert_player_failed(int status)
     msg_send(line);
 }
 
-/* urgency 1 is an alert: line, 2 a critical: one. */
+/* urgency 1 is an alert: line, 2 a critical: one.
+ *
+ * A countdown repeats: syswatch re-sends the critical line every few seconds
+ * with the seconds left in it, so a tone per line would be one long klaxon,
+ * each raising the mixer over the last one's restore. So a tone waits for the
+ * previous one to finish plus alert_repeat_s of quiet — except when the news
+ * gets worse, which always sounds at once. */
+static bool alert_tone_due(int urgency)
+{
+    static uint32_t last_at;
+    static int      last_urg;
+    static bool     rung;
+
+    int ms = cfg.alert_ms > 0 ? cfg.alert_ms : 1050;
+    int beeps = cfg.alert_beeps > 0 ? cfg.alert_beeps : 1;
+    if (urgency >= 2) { beeps += 3; ms = ms * 8 / 5; }
+    uint32_t len = (uint32_t)(beeps * ms + (beeps - 1) * 130);
+
+    uint32_t now = now_ms();
+    bool worse = urgency > last_urg;
+    /* alert_repeat_s=0 is every line — but never two tones at once, or the
+     * mixer is put back to the value the first one had already raised. */
+    bool quiet = !rung || now - last_at >= len + (uint32_t)
+                 (cfg.alert_repeat_s > 0 ? cfg.alert_repeat_s : 0) * 1000u;
+
+    if (!worse && !quiet) return false;
+    last_at = now;
+    last_urg = urgency;
+    rung = true;
+    return true;
+}
+
 static void alert_play_tone(int urgency)
 {
     if (cfg.alert_tone <= 0 || !*cfg.alert_play) return;
+    if (!alert_tone_due(urgency)) return;
 
     pid_t p = fork();
     if (p < 0) return;
@@ -6845,7 +6880,8 @@ static void usage(void)
 "  a fifo other programs can shout into, or `swbr --msg TEXT`\n"
 "  one line per message. A line may start with info:, warning: or error:,\n"
 "  and with the system's own two: alert: shows as a warning, critical: as an\n"
-"  error, and both ring the tone below\n"
+"  error, and both ring the tone below. Each line replaces the one before,\n"
+"  so a countdown that repeats itself reads as one message counting down\n"
 "  msg_fifo=           default $XDG_RUNTIME_DIR/swbr.fifo\n"
 "  msg_target=         name of the cell a message takes over while it lasts\n"
 "  msg_timeout=8       seconds, 0 = until cleared. Click it to dismiss\n"
@@ -6861,6 +6897,8 @@ static void usage(void)
 "  alert_tone=250      Hz, 0 = silent. alert_ms=1050, alert_beeps=2;\n"
 "                      critical: adds three beeps and lengthens them\n"
 "  alert_gain=35       how loud the tone itself is, percent\n"
+"  alert_repeat_s=30   quiet between two tones. A countdown repeats its line\n"
+"                      every few seconds; only worse news sounds at once\n"
 "  alert_play=         the player, fed raw 44.1k stereo s16le on stdin\n"
 "  alert_vol_min=0     lift the mixer to at least this for the tone and put\n"
 "                      it back after. alert_vol_get= / alert_vol_set= are\n"
@@ -6936,8 +6974,10 @@ static void dump_config(void)
     print_color("msg_error", c.msg_error);
     printf("\n# --- the alert tone (alert: and critical: lines) ---\n");
     printf("alert_tone=%d\nalert_ms=%d\nalert_beeps=%d\nalert_gain=%d\n"
-           "alert_play=%s\nalert_vol_min=%d\nalert_vol_get=%s\nalert_vol_set=%s\n",
-           c.alert_tone, c.alert_ms, c.alert_beeps, c.alert_gain, c.alert_play,
+           "alert_repeat_s=%d\nalert_play=%s\n"
+           "alert_vol_min=%d\nalert_vol_get=%s\nalert_vol_set=%s\n",
+           c.alert_tone, c.alert_ms, c.alert_beeps, c.alert_gain,
+           c.alert_repeat_s, c.alert_play,
            c.alert_vol_min, c.alert_vol_get, c.alert_vol_set);
     printf("\n# --- layout: keep this last, it places everything ---\n");
     printf("# bar={workspaces||cmus,volume,(clock,date)}\n");

@@ -81,8 +81,10 @@ pause, middle skips forward, right goes back. `cmus_fmt`: `%i` icon, `%n`
 artist — title, `%a`, `%t`, `%s`; default `%i %n`. Two cells work — one `%i`,
 one `%n` — if you want the icon separate from the title.
 
-**battery** reads `/sys/class/power_supply`: `83+` filling, `83-` draining, no
-sign when full. `bat_path=` picks one if yours is not `BAT0` or you have two.
+**battery** reads `/run/syswatch/battery`, the service's own `key=value`
+sample, and falls back to `/sys/class/power_supply` when that file is missing
+or more than 30 s old. `83+` filling, `83-` draining, no sign when full.
+`bat_path=` picks a sysfs battery if yours is not `BAT0` or you have two.
 `src_fmt`: `%c` capacity, `%i` sign, `%w` watts now, `%h` hours left, `%s` the
 word — `%c%i %w %h` gives `83- 21.5W 1.7h`.
 
@@ -259,37 +261,58 @@ Folded there is no room for a panel, so there is no hover unless
 `hover_slim=1`, which opens the bar while you rest on that cell. Off by
 default.
 
-## Going flat
+## Battery warnings
+
+The levels are not the bar's business. `syswatch`, a root service, reads the
+battery every 10 s whether or not a bar is running, warns at 30/20/10/5%, and
+at 1% on battery hibernates after 60 s unless the charger goes in. swbr shows
+what it sends and rings the tone.
+
+The lines arrive on the bar's own fifo, one per message:
 
 ```
-battery.alert=30,20,10,5,1
-battery.alert_msg=BATTERY %c%%
-battery.alert_tone=250
-battery.alert_cmd=[ %c -le 1 ] && poweroff
+alert: battery 20 % -- 1:05 left
+critical: battery 1 % -- hibernate in 60 s, plug in to stop
+info: battery charging -- hibernate called off
 ```
 
-Each level fires once on the way down and rearms when the charge comes back
-above it, or when the cable goes in — so 19% does not nag every ten seconds.
-The message goes through the bar's own message system, as a warning except for
-the last level, which is an error.
+`alert:` shows as a warning, `critical:` as an error, `info:` as info. The
+first two also play the tone. Preview one without waiting for a flat battery:
 
-`alert_cmd` runs at every level and **only** at a level, so a guard like
-`[ %c -le 1 ]` needs `1` in the list — otherwise it is evaluated at 5% and
-never again. `poweroff` also needs root.
+```sh
+printf 'critical: battery 1 %% -- hibernate in 60 s, plug in to stop\n' > "$XDG_RUNTIME_DIR/swbr.fifo"
+```
 
-`swbr --alert-test [CELL]` fires an alert now: it prints the levels, plays the
-tone through your own player and reports its exit status, and shows what
-`alert_cmd` would run at each level without running it. A player that fails
-during a real alert now says so on the bar instead of failing silently.
+The fifo is open `O_RDWR` for the whole run, so it never sees EOF between
+writers and syswatch never finds it unread — including under `--minimal`,
+where everything else is off but the warnings still arrive.
 
-`alert_gain` (35%) is how loud the tone itself is, which costs nothing and
-moves no mixer. When that is not enough, `alert_vol_min` raises the mixer for
-the tone and puts it back:
+### The tone
+
+Top-level keys, not `battery.*` ones: the line belongs to no cell.
 
 ```
-battery.alert_vol_min=50
-battery.alert_vol_get=amixer -M get Master | grep -o '[0-9]*%' | head -1
-battery.alert_vol_set=amixer -M -q set Master %v%
+alert_tone=250        # Hz, 0 = silent
+alert_ms=1050
+alert_beeps=2         # critical: adds three and lengthens them
+alert_gain=35         # how loud the tone itself is, percent
+alert_play=aplay -q -f cd -
+```
+
+A sine with a raised-cosine edge either side, written as raw PCM straight into
+`alert_play` (or `paplay --raw --rate=44100 --format=s16le --channels=2` on
+pipewire). Soft edges mean no click. A player that fails says so on the bar
+instead of failing silently.
+
+`swbr --alert-test` plays it here and now and reports the player's exit status.
+
+`alert_gain` costs nothing and moves no mixer. When it is not enough,
+`alert_vol_min` raises the mixer for the tone and puts it back:
+
+```
+alert_vol_min=50
+alert_vol_get=amixer -M get Master | grep -o '[0-9]*%' | head -1
+alert_vol_set=amixer -M -q set Master %v%
 ```
 
 Any pair of commands works — the first prints a number, the second takes `%v`.
@@ -298,19 +321,6 @@ the shell's own EXIT trap, so it happens even if the alert is killed part way
 through. ALSA has no per-stream volume, so this is the master control: other
 audio is louder for the second or two the tone lasts. A muted output stays
 muted; append `unmute` to the set command if you would rather it spoke anyway.
-
-The tone is a sine with a raised-cosine edge either side, written as raw PCM
-straight into `alert_play` (`aplay -q -f cd -` by default, or
-`paplay --raw --rate=44100 --format=s16le --channels=2` on pipewire). Soft
-edges mean it starts and stops without the click a test tone makes.
-`alert_tone=0` for silence, `alert_ms` and `alert_beeps` for length and count.
-The last two levels press harder — the one before last gets an extra beep and
-a fifth more length, the last three extra beeps and half as long again, so
-2.1 s of sound at 30% becomes 8.4 s at 5% and you can tell them apart from the
-next room.
-
-`alert_cmd=` runs at every level with `%c` as the percentage, which is where
-a last-ditch `[ %c -le 1 ] && systemctl poweroff` goes.
 
 ## Load per workspace
 
@@ -329,12 +339,17 @@ the folded strip. The scale is in **cores**: `1.0` is one core kept busy,
 Anything alive but below the scale gets one faint dot, so a workspace that is
 doing something never looks asleep; `ws_cpu_idle` is where that starts.
 
-swbr asks sway which window belongs to which workspace, reads `/proc`, and
-credits each process to the nearest ancestor that owns a window — a build in a
-terminal counts towards that terminal's workspace. Each process is measured by
-its own cpu time plus the time of the children it has reaped, which is what
-makes a build show up at all: every compiler process is gone before the next
-sample, and its time only survives in its parent's totals.
+swbr asks sway which window belongs to which workspace and credits each
+process to the nearest ancestor that owns a window — a build in a terminal
+counts towards that terminal's workspace.
+
+The busy processes come from `/run/syswatch/cpu`, which syswatch already
+measures for the whole system, so the bar does not walk `/proc` a second time.
+When that file is missing or stale swbr falls back to reading `/proc` itself,
+measuring each process by its own cpu time plus the time of the children it
+has reaped — which is what makes a build show up at all: every compiler
+process is gone before the next sample, and its time only survives in its
+parent's totals.
 
 ```
 ws_cpu=1  ws_cpu_interval=3  ws_cpu_idle=0.01  ws_cpu_min=0.25  ws_cpu_full=4
@@ -365,10 +380,14 @@ panel for `msg_panel` seconds (3 by default) so they can be read when the bar
 is folded:
 
 ```sh
-swbr --msg 'warn: battery at 9%'
+swbr --msg 'warn: disk almost full'
 swbr --msg clear
 echo 'info: build done' > $XDG_RUNTIME_DIR/swbr.fifo
 ```
+
+One line per message. A line may start with `info:`, `warning:` or `error:`,
+and with the system's own two: `alert:` shows as a warning and `critical:` as
+an error, and both ring the alert tone.
 
 `msg_target=` says which cell is taken over, `msg_timeout=` for how long,
 `msg_flash=0` stops the pulse and `msg_panel=0` the panel.
@@ -385,8 +404,8 @@ swbr --probe        # outputs, sizes, font metrics, and what every cell decided
 ```
 
 Two are shipped: `config.example` is short, one of each thing, and
-`config.advanced.example` is the full one — every cell, the alerts, the
-panels, and a `poweroff` at one percent. Either goes to
+`config.advanced.example` is the full one — every cell, the alert tone, the
+panels. Either goes to
 `~/.config/swbr/config`.
 
 `config.advanced.example` lists everything with defaults. The ones worth knowing:

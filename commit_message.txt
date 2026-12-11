@@ -1,34 +1,35 @@
-swbr: talk to vcam's control API, and offer the camera's resolution
+swbr 0.14.0: the system owns the battery, the bar only shows it
 
-vcam has a proper control protocol now — status in one line, monitors,
-capture formats, share and cam commands — so the cell stops reverse
-engineering state out of an overlay list and asks for it.
+syswatch, a root service, now reads the battery every 10 s with or without a
+bar running, warns at 30/20/10/5 % and hibernates at 1 % after 60 s. A bar
+that ran poweroff at 1 % would beat that by a minute, so swbr's own battery
+decisions are gone and it displays what the service sends.
 
-What that replaces:
-
-  - `list` parsing and guessing the webcam's corner from its pixel
-    rectangle. `status` says cam_pos outright, and share_monitor names the
-    monitor being shared, so the -i trick that made shares identifiable is
-    gone.
-  - sway's output list. vcam's own `monitors` is what `share start` takes,
-    which is the list that can actually be shared.
-  - vcam-ctl for most of the doing. Sharing, the webcam and the camera mode
-    go down the socket, in the same round trip that reads the new state
-    back, so the menu redraws from what vcam says it did rather than from
-    what we hoped. Two rows still shell out: picking a region needs slurp,
-    and recording is vcam-ctl's business.
-
-New row: the camera's resolution, stepped a size at a time, built from
-`capture formats` for the format in use and deduplicated by size so a
-camera with thirty near-identical modes offers three or four real choices.
-It changes what the camera sends, not what apps see — the output size is
-fixed at vcam's startup, because the loopback's readers depend on it.
-
-One round trip is now
-
-    [a command from the menu] # status # monitors # capture formats # quit
-
-with `#` marking the end of each reply, as the API describes.
+- The levels left: battery.alert=, alert_msg=, alert_cmd= and alert_escalate=
+  are no longer read, and an old config line says so instead of being
+  ignored. With them go alert_check(), alert_fire() and the poweroff example
+  in README.md and config.advanced.example.
+- The tone stayed, and moved to the top level of the config: a fifo line
+  belongs to no cell, so alert_tone/alert_ms/alert_beeps/alert_gain/
+  alert_play/alert_vol_min/alert_vol_get/alert_vol_set are config keys now.
+  An old NAME.alert_* line still sets them, so existing configs keep their
+  sound.
+- Two new fifo prefixes: alert: shows as a warning, critical: as an error,
+  and both ring the tone — critical: with three extra beeps. info: was
+  already there.
+- The fifo stays open for the whole run and is now opened in --minimal mode
+  too, where everything else is off; it was already O_RDWR, so it never sees
+  EOF between writers and syswatch never finds it unread.
+- The battery cell reads /run/syswatch/battery (capacity, status, ac, watts,
+  minutes, updated) and falls back to /sys/class/power_supply when that file
+  is missing or over 30 s old.
+- The workspace load dots read /run/syswatch/cpu, which holds cores per
+  process rather than counters, so one read is a sample and the bar no longer
+  walks /proc behind the service that just did. Same fallback on a stale or
+  missing file.
+- --alert-test is a tone preview now: there are no levels left to print.
+- README: the warnings and the critical action come from the system, with a
+  printf one-liner to preview a critical: line on the fifo.
 
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01SuAfijAAYjLpcVwhCq3AF4

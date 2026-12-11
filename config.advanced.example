@@ -326,19 +326,23 @@ battery.crit=<12:ff2222
 battery.slim=bar
 battery.slim_w=56  # same again: wide enough to count the blocks
 
-# --- shouting when it is going flat -----------------------------------------
-battery.alert=30,20,10,5,1 # percentages. Each fires once on the way down and
-                   # rearms when the charge comes back above it, or when the
-                   # cable goes in — no counter file, no repeats at 19%
-battery.alert_msg=BATTERY %c%%   # taken over the bar like any other message;
-                   # the last level is sent as an error, the rest as warnings
-battery.alert_tone=250     # Hz. A sine with soft edges, written straight to
-battery.alert_ms=1050       # the player — no click, unlike a test tone.
-battery.alert_beeps=2      # 0 Hz for silence
-battery.alert_gain=35      # how loud the tone itself is, percent of full
-                   # scale. Costs nothing and touches no mixer, so try this
-                   # before alert_vol_min below. 80 is loud but still clean
-battery.alert_play=aplay -q -f cd -
+# --- the alert tone --------------------------------------------------------
+# The levels are not swbr's business any more. syswatch, a root service, reads
+# the battery every 10 s and sends the bar a line:
+#
+#   alert: battery 20 % -- 1:05 left
+#   critical: battery 1 % -- hibernate in 60 s, plug in to stop
+#   info: battery charging -- hibernate called off
+#
+# alert: shows as a warning, critical: as an error, and both ring this tone.
+# These are top-level keys, not battery.* ones: the line belongs to no cell.
+alert_tone=250     # Hz. A sine with soft edges, written straight to the
+alert_ms=1050      # player — no click, unlike a test tone. 0 Hz for silence
+alert_beeps=2      # critical: adds three more and makes them longer
+alert_gain=35      # how loud the tone itself is, percent of full scale.
+                   # Costs nothing and touches no mixer, so try this before
+                   # alert_vol_min below. 80 is loud but still clean
+alert_play=aplay -q -f cd -
                    # on pipewire/pulse instead:
                    # paplay --raw --rate=44100 --format=s16le --channels=2
 
@@ -347,22 +351,20 @@ battery.alert_play=aplay -q -f cd -
 # killed half way through. ALSA has no per-stream level, so this is the master
 # control: music gets louder too, for the second or two the tone lasts.
 # 0 = never touch the mixer.
-battery.alert_vol_min=50
-battery.alert_vol_get=amixer -M get Master | grep -o '[0-9]*%' | head -1
-battery.alert_vol_set=amixer -M -q set Master %v%
+alert_vol_min=50
+alert_vol_get=amixer -M get Master | grep -o '[0-9]*%' | head -1
+alert_vol_set=amixer -M -q set Master %v%
                    # any pair of commands works: the first prints a number,
                    # the second takes %v. Your own alsa_control, pactl,
                    # wpctl -- whatever you already use
                    # A muted output stays muted: swbr cannot tell deliberate
                    # silence from an accident. Append `unmute` to the set
                    # command if you would rather it spoke anyway
-battery.alert_cmd=[ %c -le 1 ] && poweroff
-                   # run at every level, and ONLY at a level: the guard can
-                   # only ever be true if 1 is in the list above, which is why
-                   # it is. %c is the percentage. Check it works without
-                   # waiting for a flat battery:  swbr --alert-test
-                   # poweroff needs root — give your user a sudo rule for it,
-                   # or the command silently does nothing
+                   # Hear it without waiting for a flat battery:
+                   #   swbr --alert-test
+                   # Or send yourself the real thing:
+                   #   printf 'critical: battery 1 %% -- hibernate in 60 s\n' \
+                   #       > "$XDG_RUNTIME_DIR/swbr.fifo"
 
 # --- folding ---------------------------------------------------------------
 # Put the pointer over the bar and press the key: the bar rolls up into a thin

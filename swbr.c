@@ -73,7 +73,7 @@
 #include "sw_theme.h"
 
 #define APP_ID          "swbr"
-#define SWBR_VERSION  "0.13.0"
+#define SWBR_VERSION  "0.14.0"
 #ifndef SWBR_BUILD                 /* set by the Makefile: md5 of this file */
 #define SWBR_BUILD "unknown"
 #endif
@@ -1189,8 +1189,120 @@ static void cpu_write_cache(void)
 }
 
 /* one sample; the first call only records, the ones after it measure */
+/* syswatch already walks /proc once for the whole system, so when it is
+ * running the bar reads its answer instead of walking /proc again. The file
+ * holds cores already, not counters, so one read is a sample:
+ *
+ *   # cores=<busy cores> interval=<s> updated=<epoch>
+ *   <pid> <ppid> <cores> <comm>        1.0 = one core busy for the interval
+ */
+/* A file that stopped being written is worse than no file: it would show
+ * yesterday's numbers and never move. Past this, read the kernel direct. */
+#define SYSWATCH_STALE_S  30
+#define SYSWATCH_CPU "/run/syswatch/cpu"
+
+static bool cpu_syswatch(void)
+{
+    FILE *f = fopen(SYSWATCH_CPU, "r");
+    if (!f) return false;
+
+    char line[512];
+    if (!fgets(line, sizeof(line), f) || line[0] != '#') { fclose(f); return false; }
+    const char *u = strstr(line, "updated=");
+    long updated = u ? atol(u + 8) : 0;
+    if (updated > 0 && (long)time(NULL) - updated > SYSWATCH_STALE_S) {
+        fclose(f);                               /* the service stopped */
+        return false;
+    }
+
+    const JV *tree = sway_tree_cached();
+    if (!tree) { fclose(f); return false; }
+    cpu_nwin = 0;
+    cpu_collect_windows(tree, -1);
+
+    int cap = 256, n = 0;
+    ProcSample *now  = (ProcSample *)xmalloc((size_t)cap * sizeof *now);
+    double     *cores = (double *)xmalloc((size_t)cap * sizeof *cores);
+
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] == '#' || line[0] == '\n') continue;
+        int pid = 0, ppid = 0;
+        double cr = 0;
+        if (sscanf(line, "%d %d %lf", &pid, &ppid, &cr) != 3 || pid <= 0) continue;
+        if (n == cap) {
+            cap *= 2;
+            now   = (ProcSample *)xrealloc(now,   (size_t)cap * sizeof *now);
+            cores = (double *)xrealloc(cores, (size_t)cap * sizeof *cores);
+        }
+        now[n].pid = pid; now[n].ppid = ppid;
+        now[n].own = 0; now[n].chld = 0; now[n].ws = -1;
+        cores[n] = cr;
+        n++;
+    }
+    fclose(f);
+
+    for (int i = 1; i < n; ++i) {                /* by pid, for the walk */
+        ProcSample tmp = now[i];
+        double     tc  = cores[i];
+        int j = i - 1;
+        while (j >= 0 && now[j].pid > tmp.pid) {
+            now[j + 1] = now[j]; cores[j + 1] = cores[j]; --j;
+        }
+        now[j + 1] = tmp; cores[j + 1] = tc;
+    }
+
+    free(cpu_ws_memo);
+    cpu_ws_memo = (int *)xmalloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    for (int i = 0; i < n; ++i) cpu_ws_memo[i] = -2;
+
+    double used[MAX_WORKSPACES];
+    for (int i = 0; i < MAX_WORKSPACES; ++i) used[i] = 0;
+    cpu_top_n = 0;
+
+    for (int i = 0; i < n; ++i) {
+        int ws = cpu_ws_of_index(now, n, i);
+        if (ws >= 0 && ws < MAX_WORKSPACES) used[ws] += cores[i];
+
+        unsigned long long rank = (unsigned long long)(cores[i] * 1000.0);
+        int slot = cpu_top_n < 5 ? cpu_top_n : -1;
+        if (slot < 0) {
+            unsigned long long worst = rank;
+            for (int j = 0; j < 5; ++j)
+                if (cpu_top[j].delta < worst) { worst = cpu_top[j].delta; slot = j; }
+        } else {
+            cpu_top_n++;
+        }
+        if (slot >= 0) {
+            cpu_top[slot].pid = now[i].pid;
+            cpu_top[slot].ws = ws;
+            cpu_top[slot].delta = rank;
+        }
+    }
+
+    int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    cpu_ws_n = 0;
+    for (int i = 0; i < ws_count && i < MAX_WORKSPACES; ++i) {
+        double c = used[i] < 0 ? 0 : used[i] > ncpu ? (double)ncpu : used[i];
+        cpu_ws_cores[i] = c;
+        str_set(cpu_ws_name[cpu_ws_n], sizeof(cpu_ws_name[0]), ws_list[i].name);
+        cpu_ws_n++;
+    }
+    cpu_write_cache();
+
+    free(cores);
+    free(cpu_prev);                              /* the /proc path's state */
+    cpu_prev = NULL;
+    cpu_prev_n = 0;
+    free(now);
+    cpu_last_at = now_ms() / 1000.0;
+    return true;
+}
+
 static void cpu_sample(void)
 {
+    if (cpu_syswatch()) return;
+
     const JV *tree = sway_tree_cached();
     if (!tree) return;
     cpu_nwin = 0;
@@ -1331,15 +1443,6 @@ typedef struct {
     int   hover_cal;             /* ...or a month, with today marked         */
     int   hover_click;           /* opened by clicking, not by pointing      */
 
-    /* Shouting when the battery is going flat: a level is armed until it is
-     * crossed on the way down, and rearms when the charge comes back up past
-     * it or the cable goes in. */
-    int   alert_lv[8], alert_n, alert_fired;
-    char  alert_msg[192], alert_cmd[256], alert_play[128];
-    int   alert_tone, alert_ms, alert_beeps, alert_escalate;
-    int   alert_gain;            /* loudness of the tone itself, percent */
-    int   alert_vol_min;         /* lift the mixer to this for the alert  */
-    char  alert_vol_get[160], alert_vol_set[160];
     int   cal_off;               /* months away from this one, from the arrows */
     char  out_hover[512];        /* that, already filled in                  */
     int   hover_slim;            /* folded, hovering it opens the bar        */
@@ -1411,6 +1514,14 @@ typedef struct {
     int  cell_count;
     char msg_fifo[PATH_MAX], msg_target[32];
     int  msg_timeout, msg_flash, msg_panel;
+
+    /* The tone that comes with an alert: / critical: line on the fifo. The
+     * levels and what to do at them belong to syswatch; the bar only shows
+     * the line and makes the noise. */
+    char alert_play[128];
+    int  alert_tone, alert_ms, alert_beeps, alert_gain;
+    int  alert_vol_min;          /* lift the mixer to this for the alert */
+    char alert_vol_get[160], alert_vol_set[160];
     int  redraw_ms;              /* cell updates are held this long and
                                     merged into one frame                 */
     Col  msg_info, msg_warn, msg_error;
@@ -1495,6 +1606,16 @@ static void config_defaults(Config *c)
     c->msg_flash = 1;
     c->msg_panel = 3;
     c->redraw_ms = 250;
+    c->alert_tone = 250;         /* the low one: it carries without startling */
+    c->alert_ms = 1050;
+    c->alert_beeps = 2;
+    c->alert_gain = 35;
+    c->alert_vol_min = 0;        /* nobody's mixer is touched unless asked */
+    str_set(c->alert_play, sizeof(c->alert_play), "aplay -q -f cd -");
+    str_set(c->alert_vol_get, sizeof(c->alert_vol_get),
+            "amixer -M get Master | grep -o '[0-9]*%' | head -1");
+    str_set(c->alert_vol_set, sizeof(c->alert_vol_set),
+            "amixer -M -q set Master %v%");
     c->msg_info  = (Col){ 0x89, 0xaf, 0xc4, 0xff };
     c->msg_warn  = (Col){ 0xcb, 0x9b, 0x00, 0xff };
     c->msg_error = (Col){ 0xe0, 0x53, 0x3c, 0xff };
@@ -1566,16 +1687,6 @@ static Cell *cell_add(Config *c, const char *name)
     e->sep = 1;
     e->fd = -1;
     e->pid = -1;
-    e->alert_tone = 250;         /* the low one: it carries without startling */
-    e->alert_ms = 1050;
-    e->alert_beeps = 2;
-    e->alert_escalate = 1;
-    e->alert_gain = 35;
-    e->alert_vol_min = 0;        /* nobody's mixer is touched unless asked */
-    str_set(e->alert_play, sizeof(e->alert_play), "aplay -q -f cd -");
-    str_set(e->alert_vol_get, sizeof(e->alert_vol_get),
-            "amixer -M get Master | grep -o '[0-9]*%' | head -1");
-    str_set(e->alert_vol_set, sizeof(e->alert_vol_set), "amixer -M -q set Master %v%");
     str_set(e->align, sizeof(e->align), "right");
     str_set(e->pos, sizeof(e->pos), "right");
     return e;
@@ -1614,33 +1725,23 @@ static void cell_set(Config *c, const char *name, const char *k, const char *v)
     else if (!strcmp(k, "hover_cmd")) str_set(e->hover_cmd, sizeof(e->hover_cmd), v);
     else if (!strcmp(k, "hover_cal")) e->hover_cal = atoi(v);
     else if (!strcmp(k, "hover_click")) e->hover_click = atoi(v);
-    else if (!strcmp(k, "alert")) {
-        e->alert_n = 0;
-        char tmp[128];
-        str_set(tmp, sizeof(tmp), v);
-        for (char *tok = strtok(tmp, ","); tok && e->alert_n < 8; tok = strtok(NULL, ",")) {
-            char *t = trim(tok);
-            if (*t == '<') ++t;
-            if (*t) e->alert_lv[e->alert_n++] = atoi(t);
-        }
-        for (int i = 1; i < e->alert_n; ++i)          /* highest first */
-            for (int j = i; j > 0 && e->alert_lv[j] > e->alert_lv[j - 1]; --j) {
-                int t2 = e->alert_lv[j]; e->alert_lv[j] = e->alert_lv[j - 1];
-                e->alert_lv[j - 1] = t2;
-            }
-        e->alert_fired = 0;
+    /* The battery's levels left swbr: syswatch decides and sends a line.
+     * alert= / alert_msg= / alert_cmd= / alert_escalate= are gone; the tone
+     * keys live in the top level of the config now, and an old NAME.alert_*
+     * line still sets them so a config written before this keeps working. */
+    else if (!strcmp(k, "alert") || !strcmp(k, "alert_msg") ||
+             !strcmp(k, "alert_cmd") || !strcmp(k, "alert_escalate")) {
+        fprintf(stderr, "swbr: %s.%s= is gone — syswatch decides the battery "
+                        "levels now and sends them on the fifo\n", e->name, k);
     }
-    else if (!strcmp(k, "alert_msg")) str_set(e->alert_msg, sizeof(e->alert_msg), v);
-    else if (!strcmp(k, "alert_cmd")) str_set(e->alert_cmd, sizeof(e->alert_cmd), v);
-    else if (!strcmp(k, "alert_play")) str_set(e->alert_play, sizeof(e->alert_play), v);
-    else if (!strcmp(k, "alert_tone")) e->alert_tone = atoi(v);
-    else if (!strcmp(k, "alert_ms")) e->alert_ms = atoi(v);
-    else if (!strcmp(k, "alert_beeps")) e->alert_beeps = atoi(v);
-    else if (!strcmp(k, "alert_escalate")) e->alert_escalate = atoi(v);
-    else if (!strcmp(k, "alert_gain")) e->alert_gain = atoi(v);
-    else if (!strcmp(k, "alert_vol_min")) e->alert_vol_min = atoi(v);
-    else if (!strcmp(k, "alert_vol_get")) str_set(e->alert_vol_get, sizeof(e->alert_vol_get), v);
-    else if (!strcmp(k, "alert_vol_set")) str_set(e->alert_vol_set, sizeof(e->alert_vol_set), v);
+    else if (!strcmp(k, "alert_play")) str_set(c->alert_play, sizeof(c->alert_play), v);
+    else if (!strcmp(k, "alert_tone")) c->alert_tone = atoi(v);
+    else if (!strcmp(k, "alert_ms")) c->alert_ms = atoi(v);
+    else if (!strcmp(k, "alert_beeps")) c->alert_beeps = atoi(v);
+    else if (!strcmp(k, "alert_gain")) c->alert_gain = atoi(v);
+    else if (!strcmp(k, "alert_vol_min")) c->alert_vol_min = atoi(v);
+    else if (!strcmp(k, "alert_vol_get")) str_set(c->alert_vol_get, sizeof(c->alert_vol_get), v);
+    else if (!strcmp(k, "alert_vol_set")) str_set(c->alert_vol_set, sizeof(c->alert_vol_set), v);
     else if (!strcmp(k, "hover_slim")) e->hover_slim = atoi(v);
     else if (!strcmp(k, "source")) {
         if (!strcasecmp(v, "cmus")) {
@@ -1799,6 +1900,14 @@ static void config_set(Config *c, const char *k, const char *v)
     else if (!strcmp(k, "msg_timeout")) c->msg_timeout = atoi(v);
     else if (!strcmp(k, "msg_flash")) c->msg_flash = atoi(v);
     else if (!strcmp(k, "msg_panel")) c->msg_panel = atoi(v);
+    else if (!strcmp(k, "alert_play")) str_set(c->alert_play, sizeof(c->alert_play), v);
+    else if (!strcmp(k, "alert_tone")) c->alert_tone = atoi(v);
+    else if (!strcmp(k, "alert_ms")) c->alert_ms = atoi(v);
+    else if (!strcmp(k, "alert_beeps")) c->alert_beeps = atoi(v);
+    else if (!strcmp(k, "alert_gain")) c->alert_gain = atoi(v);
+    else if (!strcmp(k, "alert_vol_min")) c->alert_vol_min = atoi(v);
+    else if (!strcmp(k, "alert_vol_get")) str_set(c->alert_vol_get, sizeof(c->alert_vol_get), v);
+    else if (!strcmp(k, "alert_vol_set")) str_set(c->alert_vol_set, sizeof(c->alert_vol_set), v);
     else if (!strcmp(k, "redraw_ms")) c->redraw_ms = atoi(v);
     else if (!strcmp(k, "refresh")) c->redraw_ms = (int)(atof(v) * 1000.0);
     else if (!strcmp(k, "msg_info")) parse_color(v, &c->msg_info);
@@ -2682,16 +2791,23 @@ static bool msg_control(const char *t)
     return true;
 }
 
+static void alert_play_tone(int urgency);       /* defined with the cells */
+
+/* syswatch's own prefixes. alert: is a warning and critical: an error, and
+ * both ring the tone — the bar has no levels of its own to ring it. */
 static void msg_set(const char *line)
 {
     if (msg_control(line)) return;
     const char *t = line;
-    int lvl = 0;
-    if (!strncasecmp(t, "error:", 6))        { lvl = 2; t += 6; }
-    else if (!strncasecmp(t, "err:", 4))     { lvl = 2; t += 4; }
-    else if (!strncasecmp(t, "warning:", 8)) { lvl = 1; t += 8; }
-    else if (!strncasecmp(t, "warn:", 5))    { lvl = 1; t += 5; }
-    else if (!strncasecmp(t, "info:", 5))    { lvl = 0; t += 5; }
+    int lvl = 0, tone = 0;
+    if (!strncasecmp(t, "error:", 6))         { lvl = 2; t += 6; }
+    else if (!strncasecmp(t, "err:", 4))      { lvl = 2; t += 4; }
+    else if (!strncasecmp(t, "critical:", 9)) { lvl = 2; t += 9; tone = 2; }
+    else if (!strncasecmp(t, "crit:", 5))     { lvl = 2; t += 5; tone = 2; }
+    else if (!strncasecmp(t, "warning:", 8))  { lvl = 1; t += 8; }
+    else if (!strncasecmp(t, "warn:", 5))     { lvl = 1; t += 5; }
+    else if (!strncasecmp(t, "alert:", 6))    { lvl = 1; t += 6; tone = 1; }
+    else if (!strncasecmp(t, "info:", 5))     { lvl = 0; t += 5; }
     while (*t == ' ' || *t == '\t') t++;
 
     if (!*t || !strcasecmp(t, "clear") || !strcasecmp(t, "-")) {
@@ -2699,6 +2815,7 @@ static void msg_set(const char *line)
         msg_until = 0;
         return;
     }
+    if (tone) alert_play_tone(tone);
     str_set(msg_text, sizeof(msg_text), t);
     msg_level = lvl;
     msg_until = cfg.msg_timeout > 0 ? now_ms() + (uint32_t)cfg.msg_timeout * 1000u : 0;
@@ -3570,18 +3687,21 @@ static double bat_num(const char *base, const char *leaf)
  * cannot tell deliberate silence from an accident, and unmuting someone's
  * speakers is the worse mistake. Add `unmute` to alert_vol_set to override
  * that. */
-static void alert_player_cmd(const Cell *e, char *out, size_t cap)
+/* The tone that goes with an alert: or critical: line. syswatch owns the
+ * levels and the action; the bar owns the noise, so these settings sit in the
+ * top level of the config, not on a cell. */
+static void alert_player_cmd(char *out, size_t cap)
 {
-    if (e->alert_vol_min <= 0 || !*e->alert_vol_get || !*e->alert_vol_set) {
-        snprintf(out, cap, "%s", e->alert_play);
+    if (cfg.alert_vol_min <= 0 || !*cfg.alert_vol_get || !*cfg.alert_vol_set) {
+        snprintf(out, cap, "%s", cfg.alert_play);
         return;
     }
     char lo[16];
-    snprintf(lo, sizeof(lo), "%d", e->alert_vol_min);
+    snprintf(lo, sizeof(lo), "%d", cfg.alert_vol_min);
     char up[256], back[256];
     const char *vmin[] = { lo }, *vold[] = { "$_v" };
-    expand_fmt(up,   sizeof(up),   e->alert_vol_set, "v", vmin);
-    expand_fmt(back, sizeof(back), e->alert_vol_set, "v", vold);
+    expand_fmt(up,   sizeof(up),   cfg.alert_vol_set, "v", vmin);
+    expand_fmt(back, sizeof(back), cfg.alert_vol_set, "v", vold);
     snprintf(out, cap,
              "_v=$(%s 2>/dev/null | tr -cs '0-9' ' ' | awk '{print $1; exit}'); "
              "case \"$_v\" in ''|*[!0-9]*) _v= ;; esac; "
@@ -3590,26 +3710,27 @@ static void alert_player_cmd(const Cell *e, char *out, size_t cap)
              /* not exec: that replaces the shell and takes the EXIT trap with
               * it, so the volume was raised and never put back */
              "%s",
-             e->alert_vol_get, e->alert_vol_min, back, up, e->alert_play);
+             cfg.alert_vol_get, cfg.alert_vol_min, back, up, cfg.alert_play);
 }
 
 /* In the detached grandchild, so it cannot use msg_set: it goes back in
  * through the bar's own fifo, the same way `swbr --msg` does. */
-static void alert_player_failed(const Cell *e, int status)
+static void alert_player_failed(int status)
 {
     char line[400];
     if (status == -1)
-        snprintf(line, sizeof(line), "error: %s alert: cannot run '%s'",
-                 e->name, e->alert_play);
+        snprintf(line, sizeof(line), "error: alert tone: cannot run '%s'",
+                 cfg.alert_play);
     else
-        snprintf(line, sizeof(line), "error: %s alert: '%s' exited %d",
-                 e->name, e->alert_play, WIFEXITED(status) ? WEXITSTATUS(status) : status);
+        snprintf(line, sizeof(line), "error: alert tone: '%s' exited %d",
+                 cfg.alert_play, WIFEXITED(status) ? WEXITSTATUS(status) : status);
     msg_send(line);
 }
 
-static void alert_play_tone(const Cell *e, int urgency)
+/* urgency 1 is an alert: line, 2 a critical: one. */
+static void alert_play_tone(int urgency)
 {
-    if (e->alert_tone <= 0 || !*e->alert_play) return;
+    if (cfg.alert_tone <= 0 || !*cfg.alert_play) return;
 
     pid_t p = fork();
     if (p < 0) return;
@@ -3618,27 +3739,26 @@ static void alert_play_tone(const Cell *e, int urgency)
     if (fork() > 0) _exit(0);                    /* orphan it, no zombie */
 
     char player[1024];
-    alert_player_cmd(e, player, sizeof(player));
+    alert_player_cmd(player, sizeof(player));
     FILE *out = popen(player, "w");
-    if (!out) { alert_player_failed(e, -1); _exit(0); }
+    if (!out) { alert_player_failed(-1); _exit(0); }
 
     const int rate = 44100;
-    int ms = e->alert_ms > 0 ? e->alert_ms : 1050;
-    int beeps = e->alert_beeps > 0 ? e->alert_beeps : 1;
-    if (e->alert_escalate && urgency == 1) { beeps += 1; ms = ms * 6 / 5; }
-    if (e->alert_escalate && urgency >= 2) { beeps += 3; ms = ms * 8 / 5; }
+    int ms = cfg.alert_ms > 0 ? cfg.alert_ms : 1050;
+    int beeps = cfg.alert_beeps > 0 ? cfg.alert_beeps : 1;
+    if (urgency >= 2) { beeps += 3; ms = ms * 8 / 5; }
 
     int n  = rate * ms / 1000;
     int edge = rate * 15 / 1000;                 /* 15 ms in and out */
     int gap = rate * 130 / 1000;
-    double gain = clampf((float)e->alert_gain / 100.0f, 0.02f, 1.0f);
+    double gain = clampf((float)cfg.alert_gain / 100.0f, 0.02f, 1.0f);
 
     for (int b = 0; b < beeps; ++b) {
         for (int i = 0; i < n; ++i) {
             double env = 1.0;
             if (i < edge)          env = 0.5 - 0.5 * cos(M_PI * i / edge);
             else if (i > n - edge) env = 0.5 - 0.5 * cos(M_PI * (n - i) / edge);
-            double v = sin(2.0 * M_PI * e->alert_tone * i / rate) * env * gain;
+            double v = sin(2.0 * M_PI * cfg.alert_tone * i / rate) * env * gain;
             int16_t sm = (int16_t)(v * 32767.0);
             if (fwrite(&sm, 2, 1, out) != 1) { b = beeps; break; }  /* it died */
             fwrite(&sm, 2, 1, out);              /* both ears */
@@ -3652,54 +3772,55 @@ static void alert_play_tone(const Cell *e, int urgency)
     /* A tone nobody hears is indistinguishable from an alert that never
      * fired, and the player's own error goes nowhere when the bar was started
      * by sway. So say it on the bar. */
-    if (st != 0 && st != -1) alert_player_failed(e, st);
+    if (st != 0 && st != -1) alert_player_failed(st);
     _exit(0);
 }
 
-static void alert_fire(Cell *e, int level, const char *cap, bool last,
-                       int urgency)
+/* syswatch owns the battery now: a root service reads it every 10 s, decides
+ * what to warn about and when to hibernate, and leaves the numbers in
+ * /run/syswatch/battery as key=value lines. The bar reads that one small file
+ * instead of walking sysfs, and only while it is fresh: an older file means
+ * the service is not running, and then sysfs is read directly as before. */
+#define SYSWATCH_BATTERY  "/run/syswatch/battery"
+
+/* capacity=57 status=Discharging ac=0 watts=7.4 minutes=153 updated=<epoch>
+ * watts and minutes are empty when the battery does not report them. */
+static bool battery_syswatch(const char *path, char *cap, size_t cap_sz,
+                             char *status, size_t st_sz,
+                             double *rate_w, double *minutes)
 {
-    if (*e->alert_msg) {
-        char line[320], body[256];
-        const char *vals[] = { cap };
-        expand_fmt(body, sizeof(body), e->alert_msg, "c", vals);
-        snprintf(line, sizeof(line), "%s %s", last ? "error:" : "warning:", body);
-        msg_set(line);
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+
+    char line[256];
+    long updated = 0;
+    bool have_cap = false;
+    *cap = 0; *status = 0; *rate_w = -1; *minutes = -1;
+
+    while (fgets(line, sizeof(line), f)) {
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *k = trim(line), *v = trim(eq + 1);
+        if (!strcmp(k, "capacity") && *v) { str_set(cap, cap_sz, v); have_cap = true; }
+        else if (!strcmp(k, "status"))  str_set(status, st_sz, v);
+        else if (!strcmp(k, "watts") && *v)   *rate_w  = atof(v);
+        else if (!strcmp(k, "minutes") && *v) *minutes = atof(v);
+        else if (!strcmp(k, "updated") && *v) updated  = atol(v);
     }
-    if (*e->alert_cmd) {
-        char cmd[320];
-        const char *vals[] = { cap };
-        expand_fmt(cmd, sizeof(cmd), e->alert_cmd, "c", vals);
-        run_command(cmd);
-    }
-    alert_play_tone(e, urgency);
-    (void)level;
+    fclose(f);
+    if (!have_cap) return false;
+
+    /* A file that stopped being written is worse than no file: it would show
+     * yesterday's charge and never move. */
+    if (updated > 0 && (long)time(NULL) - updated > SYSWATCH_STALE_S) return false;
+    return true;
 }
 
-/* Levels are crossed on the way down, once each, and rearm on the way back
- * up — the same idea as the shell script's counter file, without the file. */
-static void alert_check(Cell *e, int cap, bool discharging)
-{
-    if (!e->alert_n) return;
-
-    if (!discharging) { e->alert_fired = 0; return; }
-
-    for (int i = 0; i < e->alert_n; ++i)
-        if (cap > e->alert_lv[i] + 2 && (e->alert_fired & (1 << i)))
-            e->alert_fired &= ~(1 << i);         /* charge came back */
-
-    for (int i = 0; i < e->alert_n; ++i) {
-        if (cap > e->alert_lv[i] || (e->alert_fired & (1 << i))) continue;
-        e->alert_fired |= 1 << i;
-        char c[16];
-        snprintf(c, sizeof(c), "%d", cap);
-        int urgency = i == e->alert_n - 1 ? 2 : i == e->alert_n - 2 ? 1 : 0;
-        alert_fire(e, e->alert_lv[i], c, i == e->alert_n - 1, urgency);
-        break;                                   /* one level per sample */
-    }
-}
-
-static void battery_read(Cell *e)
+/* The fallback: /sys/class/power_supply, read the way the bar always did. */
+static bool battery_sysfs(Cell *e, char *cap, size_t cap_sz,
+                          char *status, size_t st_sz,
+                          double *rate_w, double *minutes)
 {
     char base[320] = "";
 
@@ -3710,7 +3831,7 @@ static void battery_read(Cell *e)
         str_set(base, sizeof(base), e->src_path);
     } else {
         DIR *d = opendir("/sys/class/power_supply");
-        if (!d) { e->out[0] = 0; return; }
+        if (!d) return false;
         struct dirent *de;
         while ((de = readdir(d)) != NULL) {
             char probe[400];
@@ -3722,18 +3843,19 @@ static void battery_read(Cell *e)
         }
         closedir(d);
     }
-    if (!*base) { e->out[0] = 0; return; }
+    if (!*base) return false;
 
-    char path[400], cap[32] = "", status[32] = "";
+    char path[400], raw_cap[32] = "", raw_st[32] = "";
     snprintf(path, sizeof(path), "%s/capacity", base);
     FILE *f = fopen(path, "r");
-    if (f) { if (fgets(cap, sizeof(cap), f)) {} fclose(f); }
+    if (f) { if (fgets(raw_cap, sizeof(raw_cap), f)) {} fclose(f); }
     snprintf(path, sizeof(path), "%s/status", base);
     f = fopen(path, "r");
-    if (f) { if (fgets(status, sizeof(status), f)) {} fclose(f); }
+    if (f) { if (fgets(raw_st, sizeof(raw_st), f)) {} fclose(f); }
 
-    char *c = trim(cap), *st = trim(status);
-    if (!*c) { e->out[0] = 0; return; }
+    if (!*trim(raw_cap)) return false;
+    str_set(cap, cap_sz, trim(raw_cap));
+    str_set(status, st_sz, trim(raw_st));
 
     /* What it is doing right now, in watts, and how long that leaves. Some
      * kernels report energy and power, others charge and current; either pair
@@ -3749,19 +3871,40 @@ static void battery_read(Cell *e)
                                        full_u = full_u * volt / 1e6; }
     }
 
+    *rate_w  = rate_u > 0 ? rate_u / 1e6 : -1;
+    *minutes = -1;
+    if (rate_u > 0 && now_u >= 0) {
+        bool up = !strcasecmp(status, "Full") || !strcasecmp(status, "Charging");
+        double left_u = up ? (full_u > now_u ? full_u - now_u : 0) : now_u;
+        *minutes = left_u / rate_u * 60.0;
+    }
+    return true;
+}
+
+static void battery_read(Cell *e)
+{
+    char cap[32] = "", status[32] = "";
+    double rate_w = -1, minutes = -1;
+
+    if (!battery_syswatch(SYSWATCH_BATTERY, cap, sizeof(cap),
+                          status, sizeof(status), &rate_w, &minutes) &&
+        !battery_sysfs(e, cap, sizeof(cap), status, sizeof(status),
+                       &rate_w, &minutes)) {
+        e->out[0] = 0;
+        return;
+    }
+
+    char *c = cap, *st = status;
     char watts[32] = "", hours[32] = "";
-    if (rate_u > 0) snprintf(watts, sizeof(watts), "%.1fW", rate_u / 1e6);
+    if (rate_w > 0) snprintf(watts, sizeof(watts), "%.1fW", rate_w);
 
     bool full = !strcasecmp(st, "Full");
     bool up   = full || !strcasecmp(st, "Charging");
     e->state  = up ? PS_PLAYING : PS_PAUSED;     /* reused: filling or not */
 
-    alert_check(e, atoi(c), !up);
-
-    if (rate_u > 0 && now_u >= 0) {
-        double left_u = up ? (full_u > now_u ? full_u - now_u : 0) : now_u;
-        double h = left_u / rate_u;
-        if (h > 0 && h < 100) snprintf(hours, sizeof(hours), "%.1fh", h);
+    if (minutes > 0) {
+        double h = minutes / 60.0;
+        if (h < 100) snprintf(hours, sizeof(hours), "%.1fh", h);
     }
 
     /* %c capacity, %i the sign, %w watts, %h hours left, %s the word.
@@ -6562,11 +6705,12 @@ static void usage(void)
 "                      source=window cells). tree_min_s=5 is how often it\n"
 "                      may be asked for at most, and only after a change\n"
 "  --minimal           a bare bar: workspaces only, no cells, no tree, no\n"
-"                      keyboard grab, no fifo. For finding out which part of\n"
-"                      swbr a compositor is unhappy about\n"
+"                      keyboard grab. The fifo stays on, or the system's\n"
+"                      battery warnings would be lost. For finding out which\n"
+"                      part of swbr a compositor is unhappy about\n"
 "  --probe             print outputs, sizes, font metrics and cell values\n"
-"  --alert-test [CELL]  fire a cell's alert here and now: the tone through\n"
-"                      its own player, and what alert_cmd would run\n"
+"  --alert-test        play the alert tone here and now, through its own\n"
+"                      player, and say what it does to the mixer\n"
 "  --slim              start folded (same as start_collapsed=1)\n"
 "  --toggle            fold or unfold the running bar. Also --fold/--unfold\n"
 "                      bindsym $mod+b exec swbr --toggle\n"
@@ -6680,12 +6824,7 @@ static void usage(void)
 "                      fit rather than truncating\n"
 "  NAME.hover_click=0  1 = the panel opens on a click and stays until you\n"
 "                      click again, instead of following the pointer\n"
-"  NAME.alert=30,20,10,5   percentages that fire once on the way down and\n"
-"                      rearm on the way up. alert_msg= the text, alert_cmd=\n"
-"                      a command (%c is the percentage), alert_tone= Hz,\n"
-"                      alert_ms=, alert_beeps=, alert_play= the player,\n"
-"                      alert_gain=35 how loud the tone itself is, and\n"
-"                      alert_vol_min=0 a mixer floor just for the alert\n"
+
 "  NAME.hover_slim=0   1 = folded, resting on this cell opens the bar for as\n"
 "                      long as you stay on it\n"
 "  NAME.slim_color2=   second colour: the minutes of a clock cell, and its\n"
@@ -6704,6 +6843,9 @@ static void usage(void)
 "\n"
 "messages\n"
 "  a fifo other programs can shout into, or `swbr --msg TEXT`\n"
+"  one line per message. A line may start with info:, warning: or error:,\n"
+"  and with the system's own two: alert: shows as a warning, critical: as an\n"
+"  error, and both ring the tone below\n"
 "  msg_fifo=           default $XDG_RUNTIME_DIR/swbr.fifo\n"
 "  msg_target=         name of the cell a message takes over while it lasts\n"
 "  msg_timeout=8       seconds, 0 = until cleared. Click it to dismiss\n"
@@ -6714,6 +6856,15 @@ static void usage(void)
 "  msg_flash=1         pulse the folded strip in the message colour\n"
 "  msg_panel=3         seconds the message also drops into the panel\n"
 "  msg_info= msg_warn= msg_error=\n"
+"\n"
+"the alert tone (alert: and critical: lines)\n"
+"  alert_tone=250      Hz, 0 = silent. alert_ms=1050, alert_beeps=2;\n"
+"                      critical: adds three beeps and lengthens them\n"
+"  alert_gain=35       how loud the tone itself is, percent\n"
+"  alert_play=         the player, fed raw 44.1k stereo s16le on stdin\n"
+"  alert_vol_min=0     lift the mixer to at least this for the tone and put\n"
+"                      it back after. alert_vol_get= / alert_vol_set= are\n"
+"                      how, %v is the value\n"
 "\n"
 "folding\n"
 "  hide_key=space      hover the bar and press this to fold it into a strip\n"
@@ -6783,6 +6934,11 @@ static void dump_config(void)
     print_color("msg_info", c.msg_info);
     print_color("msg_warn", c.msg_warn);
     print_color("msg_error", c.msg_error);
+    printf("\n# --- the alert tone (alert: and critical: lines) ---\n");
+    printf("alert_tone=%d\nalert_ms=%d\nalert_beeps=%d\nalert_gain=%d\n"
+           "alert_play=%s\nalert_vol_min=%d\nalert_vol_get=%s\nalert_vol_set=%s\n",
+           c.alert_tone, c.alert_ms, c.alert_beeps, c.alert_gain, c.alert_play,
+           c.alert_vol_min, c.alert_vol_get, c.alert_vol_set);
     printf("\n# --- layout: keep this last, it places everything ---\n");
     printf("# bar={workspaces||cmus,volume,(clock,date)}\n");
     printf("\n# --- status (only when no cells are configured) ---\n");
@@ -7035,65 +7191,46 @@ static void on_signal(int s)
  * printed and played here and now, so you find out whether the player works
  * before the battery is flat. The command is only shown — a test that powers
  * the machine off is not a test. */
+/* The levels are syswatch's now, so there is nothing to test but the noise:
+ * this plays what an alert: line will play, and says what it would do to the
+ * mixer on the way. */
 static int alert_test(const char *name)
 {
-    Cell *e = NULL;
-    for (int i = 0; i < cfg.cell_count; ++i) {
-        if (name && *name) { if (!strcmp(cfg.cell[i].name, name)) { e = &cfg.cell[i]; break; } }
-        else if (cfg.cell[i].alert_n) { e = &cfg.cell[i]; break; }
-    }
-    if (!e) { fprintf(stderr, "swbr: no cell '%s' with alert= set\n", name ? name : ""); return 1; }
-    if (!e->alert_n) { fprintf(stderr, "swbr: cell '%s' has no alert= levels\n", e->name); return 1; }
+    (void)name;
     signal(SIGPIPE, SIG_IGN);     /* a player that dies must not kill the test */
 
-    printf("cell      %s\n", e->name);
-    printf("levels    ");
-    for (int i = 0; i < e->alert_n; ++i) printf("%d%s", e->alert_lv[i], i + 1 < e->alert_n ? "," : "\n");
-    printf("message   %s\n", *e->alert_msg ? e->alert_msg : "(none)");
-    printf("player    %s\n", *e->alert_play ? e->alert_play : "(none)");
-    printf("tone      %d Hz, %d ms, %d beeps%s, gain %d%%\n", e->alert_tone,
-           e->alert_ms, e->alert_beeps, e->alert_escalate ? ", escalating" : "",
-           e->alert_gain);
-    if (e->alert_vol_min > 0)
+    puts("levels    syswatch decides them and sends alert:/critical: lines");
+    printf("player    %s\n", *cfg.alert_play ? cfg.alert_play : "(none)");
+    printf("tone      %d Hz, %d ms, %d beeps (critical: adds 3), gain %d%%\n",
+           cfg.alert_tone, cfg.alert_ms, cfg.alert_beeps, cfg.alert_gain);
+    if (cfg.alert_vol_min > 0)
         printf("volume    lifted to at least %d%% for the tone, then put back\n",
-               e->alert_vol_min);
+               cfg.alert_vol_min);
     else
         puts("volume    the mixer is left alone (alert_vol_min=0)");
 
-    if (*e->alert_cmd) {
-        printf("\nalert_cmd runs at every level, and only at a level:\n");
-        for (int i = 0; i < e->alert_n; ++i) {
-            char buf[320], cs[16];
-            snprintf(cs, sizeof(cs), "%d", e->alert_lv[i]);
-            const char *vals[] = { cs };
-            expand_fmt(buf, sizeof(buf), e->alert_cmd, "c", vals);
-            printf("  %3d%%  sh -c \"%s\"\n", e->alert_lv[i], buf);
-        }
-        printf("  (not run by this test)\n");
-    }
-
-    if (e->alert_tone <= 0 || !*e->alert_play) { puts("\nno tone configured"); return 0; }
+    if (cfg.alert_tone <= 0 || !*cfg.alert_play) { puts("\nno tone configured"); return 0; }
 
     /* Straight to the player, in this process, so its own errors land on the
      * terminal and the exit status is the answer. */
     char player[1024];
-    alert_player_cmd(e, player, sizeof(player));
-    if (e->alert_vol_min > 0) printf("\nplayer    %s\n", player);
+    alert_player_cmd(player, sizeof(player));
+    if (cfg.alert_vol_min > 0) printf("\nplayer    %s\n", player);
 
     printf("\nplaying... ");
     fflush(stdout);
     FILE *out = popen(player, "w");
     if (!out) { printf("cannot run it: %s\n", strerror(errno)); return 1; }
     const int rate = 44100;
-    int n = rate * (e->alert_ms > 0 ? e->alert_ms : 1050) / 1000;
+    int n = rate * (cfg.alert_ms > 0 ? cfg.alert_ms : 1050) / 1000;
     int edge = rate * 15 / 1000;
-    double gain = clampf((float)e->alert_gain / 100.0f, 0.02f, 1.0f);
-    for (int b = 0; b < (e->alert_beeps > 0 ? e->alert_beeps : 1); ++b) {
+    double gain = clampf((float)cfg.alert_gain / 100.0f, 0.02f, 1.0f);
+    for (int b = 0; b < (cfg.alert_beeps > 0 ? cfg.alert_beeps : 1); ++b) {
         for (int i = 0; i < n; ++i) {
             double env = 1.0;
             if (i < edge) env = 0.5 - 0.5 * cos(M_PI * i / edge);
             else if (i > n - edge) env = 0.5 - 0.5 * cos(M_PI * (n - i) / edge);
-            double v = sin(2.0 * M_PI * e->alert_tone * i / rate) * env * gain;
+            double v = sin(2.0 * M_PI * cfg.alert_tone * i / rate) * env * gain;
             int16_t sm = (int16_t)(v * 32767.0);
             if (fwrite(&sm, 2, 1, out) != 1) break;
             fwrite(&sm, 2, 1, out);
@@ -7209,12 +7346,12 @@ int main(int argc, char **argv)
         cfg.ws_cpu = 0;
         cfg.signals = 0;
         cfg.hover_keys = 0;
-        cfg.msg_flash = 0;
-        cfg.msg_panel = 0;
         cfg.status_command[0] = 0;
         no_tree_flag = 1;
+        /* The fifo stays: syswatch's battery warnings come through it, and a
+         * bar that drops them is worse than no bar. */
         fprintf(stderr, "swbr: minimal — workspaces only, no cells, no tree,\n"
-                        "swbr:           no keyboard grab, no message fifo\n");
+                        "swbr:           no keyboard grab. The fifo stays on.\n");
     }
 
     for (int i = 0; i < output_count; ++i)
@@ -7222,7 +7359,7 @@ int main(int argc, char **argv)
 
     if (*cfg.status_command && !cfg.cell_count) status_spawn();
     cells_tick();
-    if (!minimal) msg_open();
+    msg_open();        /* also in --minimal: the warnings arrive here */
 
     if (probe) {
         if (cfg.ws_cpu) cpu_sample();           /* the first of the two */

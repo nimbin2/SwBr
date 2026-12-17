@@ -326,6 +326,25 @@ battery.crit=<12:ff2222
 battery.slim=bar
 battery.slim_w=56  # same again: wide enough to count the blocks
 
+# --- what the package manager is building -----------------------------------
+# cgroup v2 under /sys/fs/cgroup/builds, readable as a normal user. The
+# directory exists only while a build runs, so the cell is gone on an idle
+# machine and no polling of anything heavier is needed.
+cell=builds
+builds.source=builds
+builds.interval=3          # 2-5 s is the useful range
+builds.src_fmt=building %n · %m · %c cores%o
+                           # %n account (p_gcc, or p_gcc (chroot)), %m memory
+                           # now, %P peak, %c cores, %p processes, %k how many
+                           # builds, %o "+2" for the rest, %f "paused"
+builds.hover=%a             # every build on one line, in the panel
+builds.hover_click=0
+builds.slim=dots           # folded: one dot per build, up to three
+builds.fg=cfd6b8
+# Pausing is root's: `lfs-helper builds --pause p_gcc`. Give yourself a
+# sudoers rule for it and this becomes a click:
+# builds.button1=sudo -n lfs-helper builds --pause
+
 # --- the alert tone --------------------------------------------------------
 # The levels are not swbr's business any more. syswatch, a root service, reads
 # the battery every 10 s and sends the bar a line:
@@ -427,7 +446,7 @@ button7=cmus_control next
 #   (..) glues items together with no separator between them.
 #   names are cell names plus the built-ins "workspaces" and "mode".
 # ---------------------------------------------------------------------------
-bar={workspaces,mode||(cmus,cmusui),volume,(docker,mpv),vcam,clock,(cpu,temp),battery}
+bar={workspaces,mode||(cmus,cmusui),volume,(docker,mpv),builds,vcam,clock,(cpu,temp),battery}
 
 # --- colors: #rrggbb or #rrggbbaa ------------------------------------------
 bg=26313fe6         # the bar itself

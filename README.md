@@ -88,6 +88,20 @@ or more than 30 s old. `83+` filling, `83-` draining, no sign when full.
 `src_fmt`: `%c` capacity, `%i` sign, `%w` watts now, `%h` hours left, `%s` the
 word — `%c%i %w %h` gives `83- 21.5W 1.7h`.
 
+**builds** shows what the package manager is compiling, read from cgroup v2
+under `/sys/fs/cgroup/builds` — no root, no helper: the directory exists only
+while that build runs, so an empty one means an idle machine and the cell
+disappears. Prints `building p_gcc · 3.1 GiB · 9.8 cores`. Folded, it is one
+dot per build. `src_fmt`: `%n` the account, `%m` memory now, `%P` its peak,
+`%c` cores, `%p` processes, `%k` how many builds, `%o` `+2` for the ones not
+shown, `%f` `paused`, `%a` every build on one line (what `hover=` gets by default).
+A build in a chroot is named `<account>-in-<dev.ino>` and shows as
+`p_gcc (chroot)`. Cores is the rise in `cpu.stat`'s `usage_usec` over the
+poll, except on the first sight of a build, where it is the average since the
+cgroup was made — so the cell says something true straight away. Pausing a
+build is root's, so there is no click action; `lfs-helper builds` prints the
+same as text.
+
 **window** asks sway which workspaces have a window of `program=` and prints
 `mpv [3|5]`. Matched against the app id, the X11 class, then the title.
 `src_fmt`: `%n` the cell's name, `%w` the workspaces, `%c` the count.

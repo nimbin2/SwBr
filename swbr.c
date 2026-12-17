@@ -73,7 +73,7 @@
 #include "sw_theme.h"
 
 #define APP_ID          "swbr"
-#define SWBR_VERSION  "0.14.1"
+#define SWBR_VERSION  "0.15.0"
 #ifndef SWBR_BUILD                 /* set by the Makefile: md5 of this file */
 #define SWBR_BUILD "unknown"
 #endif
@@ -1425,7 +1425,7 @@ static void cpu_sample(void)
  * `NAME.source=cmus` is the exception: swbr runs cmus-remote itself and reads
  * the answer, so whether something is playing is a fact rather than a guess
  * at what a script happened to print. */
-enum { SRC_CMD, SRC_CMUS, SRC_BATTERY, SRC_WINDOW, SRC_VCAM };
+enum { SRC_CMD, SRC_CMUS, SRC_BATTERY, SRC_WINDOW, SRC_VCAM, SRC_BUILDS };
 enum { PS_UNKNOWN = -1, PS_STOPPED = 0, PS_PAUSED = 1, PS_PLAYING = 2 };
 typedef struct {
     char  name[32];
@@ -1774,6 +1774,12 @@ static void cell_set(Config *c, const char *name, const char *k, const char *v)
             if (!e->interval) e->interval = 20;
             if (e->slim == SLIM_AUTO) e->slim = SLIM_BAR;
             if (e->slim_max <= e->slim_min) { e->slim_min = 0; e->slim_max = 100; }
+        } else if (!strcasecmp(v, "builds") || !strcasecmp(v, "build")) {
+            e->source = SRC_BUILDS;
+            e->cmd[0] = 0;                       /* it reads cgroup files */
+            if (!e->interval) e->interval = 3;   /* the spec says 2-5 s */
+            if (e->slim == SLIM_AUTO) e->slim = SLIM_DOTS;
+            if (!e->hide_empty) e->hide_empty = 1;   /* gone when idle */
         } else if (!strcasecmp(v, "vcam")) {
             e->source = SRC_VCAM;
             /* it asks the socket, so there is nothing to run */
@@ -1908,6 +1914,7 @@ static void config_set(Config *c, const char *k, const char *v)
     else if (!strcmp(k, "alert_ms")) c->alert_ms = atoi(v);
     else if (!strcmp(k, "alert_beeps")) c->alert_beeps = atoi(v);
     else if (!strcmp(k, "alert_gain")) c->alert_gain = atoi(v);
+    else if (!strcmp(k, "alert_repeat_s")) c->alert_repeat_s = atoi(v);
     else if (!strcmp(k, "alert_vol_min")) c->alert_vol_min = atoi(v);
     else if (!strcmp(k, "alert_vol_get")) str_set(c->alert_vol_get, sizeof(c->alert_vol_get), v);
     else if (!strcmp(k, "alert_vol_set")) str_set(c->alert_vol_set, sizeof(c->alert_vol_set), v);
@@ -3653,6 +3660,204 @@ static void window_read(Cell *e)
         expand_fmt(e->out_hover, sizeof(e->out_hover), e->hover_fmt, "nwc", vals);
 }
 
+/* What the package manager is building, from cgroup v2.
+ *
+ * lfs-pkgusr puts every build in /sys/fs/cgroup/builds/<account>/, readable
+ * as a normal user, and the directory exists only while that build runs — so
+ * the cell is the directory listing, and an empty builds/ means an idle
+ * machine. Apps are deliberately not in cgroups, so nothing here is about
+ * them. Pausing is root's, so this reads and says nothing about doing. */
+#define CG_BUILDS "/sys/fs/cgroup/builds"
+
+typedef struct {
+    char     dir[64];            /* the cgroup's own name, for matching */
+    char     show[72];           /* p_gcc, or p_gcc (chroot) */
+    double   cores;
+    uint64_t mem, peak;
+    int      pids, frozen;
+} Build;
+
+/* usage_usec is a total, so cores needs the one before it. */
+typedef struct { char dir[64]; uint64_t usec; uint32_t at; } BuildPrev;
+static BuildPrev builds_prev[16];
+static int       builds_prev_n;
+
+static uint64_t cg_u64(const char *root, const char *base, const char *leaf,
+                       const char *key)
+{
+    char path[512], line[128];
+    snprintf(path, sizeof(path), "%s/%s/%s", root, base, leaf);
+    FILE *f = fopen(path, "r");
+    if (!f) return UINT64_MAX;                   /* the build ended mid-read */
+    uint64_t out = UINT64_MAX;
+    while (fgets(line, sizeof(line), f)) {
+        if (!key) { out = strtoull(trim(line), NULL, 10); break; }
+        size_t kl = strlen(key);
+        if (!strncmp(line, key, kl) && line[kl] == ' ') {
+            out = strtoull(line + kl + 1, NULL, 10);
+            break;
+        }
+    }
+    fclose(f);
+    return out;
+}
+
+/* 3.1 GiB, 480 MiB, 12 KiB — the unit people say about a build. */
+static void mem_human(uint64_t b, char *out, size_t cap)
+{
+    if (b >= (1ull << 30)) snprintf(out, cap, "%.1f GiB", (double)b / (double)(1ull << 30));
+    else if (b >= (1ull << 20)) snprintf(out, cap, "%.0f MiB", (double)b / (double)(1ull << 20));
+    else snprintf(out, cap, "%.0f KiB", (double)b / 1024.0);
+}
+
+/* A build in a chroot is named <account>-in-<dev.ino>, which is an identity,
+ * not something to read. The suffix is digits and a dot, so an account whose
+ * own name holds "-in-" is not mistaken for one. */
+static void build_show_name(const char *dir, char *out, size_t cap)
+{
+    const char *p = strstr(dir, "-in-");
+    if (p) {
+        const char *q = p + 4;
+        bool id = *q != 0;
+        for (; *q; ++q) if (!isdigit((unsigned char)*q) && *q != '.') { id = false; break; }
+        if (id) {
+            int n = (int)(p - dir);
+            snprintf(out, cap, "%.*s (chroot)", n, dir);
+            return;
+        }
+    }
+    str_set(out, cap, dir);
+}
+
+static int builds_scan(const char *root, Build *out, int max)
+{
+    DIR *d = opendir(root);
+    if (!d) return 0;
+
+    uint32_t now = now_ms();
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && n < max) {
+        if (de->d_name[0] == '.') continue;
+
+        uint64_t usec = cg_u64(root, de->d_name, "cpu.stat", "usage_usec");
+        uint64_t mem  = cg_u64(root, de->d_name, "memory.current", NULL);
+        if (usec == UINT64_MAX || mem == UINT64_MAX) continue;   /* it ended */
+
+        Build *b = &out[n];
+        str_set(b->dir, sizeof(b->dir), de->d_name);
+        build_show_name(de->d_name, b->show, sizeof(b->show));
+        b->mem = mem;
+        b->peak = cg_u64(root, de->d_name, "memory.peak", NULL);
+        if (b->peak == UINT64_MAX) b->peak = mem;
+        uint64_t p = cg_u64(root, de->d_name, "pids.current", NULL);
+        b->pids = p == UINT64_MAX ? 0 : (int)p;
+        uint64_t fz = cg_u64(root, de->d_name, "cgroup.freeze", NULL);
+        b->frozen = fz == 1;
+
+        b->cores = 0;
+        BuildPrev *pv = NULL;
+        for (int i = 0; i < builds_prev_n; ++i)
+            if (!strcmp(builds_prev[i].dir, de->d_name)) { pv = &builds_prev[i]; break; }
+        if (pv && now > pv->at && usec >= pv->usec) {
+            b->cores = (double)(usec - pv->usec) / (double)(now - pv->at) / 1000.0;
+        } else {
+            /* First sight of this build: its average since the cgroup was
+             * made, so the cell says something true immediately instead of
+             * 0.0 for one interval. It converges on the live rate from the
+             * next poll. */
+            char dp[512];
+            struct stat st;
+            snprintf(dp, sizeof(dp), "%s/%s", root, de->d_name);
+            if (!stat(dp, &st) && (time_t)st.st_ctime > 0) {
+                double age = difftime(time(NULL), st.st_ctime);
+                if (age >= 1.0) b->cores = (double)usec / 1e6 / age;
+            }
+        }
+        if (!pv) {
+            if (builds_prev_n < (int)(sizeof(builds_prev) / sizeof(builds_prev[0])))
+                pv = &builds_prev[builds_prev_n++];
+            else pv = &builds_prev[0];
+            str_set(pv->dir, sizeof(pv->dir), de->d_name);
+        }
+        pv->usec = usec;
+        pv->at = now;
+        n++;
+    }
+    closedir(d);
+
+    for (int i = 1; i < n; ++i) {                /* busiest first */
+        Build t = out[i];
+        int j = i - 1;
+        while (j >= 0 && out[j].cores < t.cores) { out[j + 1] = out[j]; --j; }
+        out[j + 1] = t;
+    }
+    /* Forget the builds that are over, or a long run collects every package
+     * it ever built and the oldest entry gets recycled while still in use. */
+    int keep = 0;
+    for (int i = 0; i < builds_prev_n; ++i) {
+        bool live = false;
+        for (int j = 0; j < n; ++j) if (!strcmp(out[j].dir, builds_prev[i].dir)) live = true;
+        if (live) builds_prev[keep++] = builds_prev[i];
+    }
+    builds_prev_n = keep;
+    return n;
+}
+
+static int builds_count;                         /* for the folded dots */
+
+static void builds_read(Cell *e)
+{
+    e->out[0] = 0;
+    e->out_hover[0] = 0;
+    e->state = PS_STOPPED;
+    builds_count = 0;
+
+    /* No cgroup v2, or a system that is not lfs-pkgusr: the cell is simply
+     * not a thing here, which hide_empty turns into no cell at all. */
+    /* src_path= points it somewhere else, which is also how it gets tested
+     * without a build running. */
+    const char *root = *e->src_path ? e->src_path : CG_BUILDS;
+    if (!*e->src_path && access("/sys/fs/cgroup/cgroup.controllers", R_OK) != 0) return;
+
+    Build b[16];
+    int n = builds_scan(root, b, 16);
+    if (n <= 0) return;                          /* builds/ stays when empty */
+
+    builds_count = n;
+    e->state = b[0].frozen ? PS_PAUSED : PS_PLAYING;
+
+    char mem[32], peak[32], cores[16], pids[16], cnt[16], more[32] = "";
+    mem_human(b[0].mem, mem, sizeof(mem));
+    mem_human(b[0].peak, peak, sizeof(peak));
+    snprintf(cores, sizeof(cores), "%.1f", b[0].cores);
+    snprintf(pids, sizeof(pids), "%d", b[0].pids);
+    snprintf(cnt, sizeof(cnt), "%d", n);
+    if (n > 1) snprintf(more, sizeof(more), " +%d", n - 1);
+
+    /* Every build on one line, for the panel. */
+    char all[512] = "";
+    for (int i = 0; i < n; ++i) {
+        char one[128], m[32];
+        mem_human(b[i].mem, m, sizeof(m));
+        snprintf(one, sizeof(one), "%s%s · %s · %.1f cores%s",
+                 i ? "   " : "", b[i].show, m, b[i].cores,
+                 b[i].frozen ? " (paused)" : "");
+        size_t have = strlen(all);
+        if (have + strlen(one) + 1 < sizeof(all)) memcpy(all + have, one, strlen(one) + 1);
+    }
+
+    const char *vals[] = { b[0].show, mem, cores, pids, cnt, more, peak, all,
+                           b[0].frozen ? "paused" : "" };
+    expand_fmt(e->out, sizeof(e->out),
+               *e->src_fmt ? e->src_fmt : "building %n · %m · %c cores%o",
+               "nmcpkoPaf", vals);
+    if (*e->hover_fmt)
+        expand_fmt(e->out_hover, sizeof(e->out_hover), e->hover_fmt, "nmcpkoPaf", vals);
+    else
+        str_set(e->out_hover, sizeof(e->out_hover), all);
+}
+
 /* capacity and status under /sys/class/power_supply: "83+" while it is
  * filling, "83-" while it is not. The sign says the direction, the number says the
  * charge, and neither needs a script. */
@@ -3970,6 +4175,7 @@ static void cell_finish(Cell *e)
     if (e->source == SRC_BATTERY) { battery_read(e); e->len = 0; return; }
     if (e->source == SRC_WINDOW)  { window_read(e);  e->len = 0; return; }
     if (e->source == SRC_VCAM)    { vcam_read(e);    e->len = 0; return; }
+    if (e->source == SRC_BUILDS)  { builds_read(e);  e->len = 0; return; }
 
     char *t = trim(e->buf);
     for (char *q = t; *q; ++q) if (*q == '\n' || *q == '\r' || *q == '\t') *q = ' ';
@@ -4034,8 +4240,9 @@ static void cells_tick(void)
         if (e->next_run && (int32_t)(t - e->next_run) < 0) continue;
 
         if ((e->source == SRC_BATTERY || e->source == SRC_WINDOW ||
-             e->source == SRC_VCAM) && !*e->cmd) {
-            if (e->source == SRC_WINDOW)    window_read(e);   /* no process */
+             e->source == SRC_VCAM || e->source == SRC_BUILDS) && !*e->cmd) {
+            if (e->source == SRC_BUILDS)    builds_read(e);   /* no process */
+            else if (e->source == SRC_WINDOW) window_read(e);
             else if (e->source == SRC_VCAM) {
                 str_set(VCAM_SOCK_SET, sizeof(VCAM_SOCK_SET), e->sock);
                 vcam_ask();
@@ -4120,7 +4327,7 @@ static bool cell_visible(Cell *e)
     /* Nothing to say and nothing to manage: an empty box in the bar is worse
        than no box. hide_empty does this for a command cell, but only if it
        was asked to; for vcam it is the whole point of the cell. */
-    if (e->source == SRC_VCAM && !*e->out) return false;
+    if ((e->source == SRC_VCAM || e->source == SRC_BUILDS) && !*e->out) return false;
     if (!*e->cmd && !*e->fmt && !*e->empty && e->source == SRC_CMD) return false;
     if (*e->out) return true;
     return *e->empty || !e->hide_empty;      /* a placeholder stays clickable */
@@ -4416,6 +4623,8 @@ static int slim_mode(Cell *e)
 static int slim_dot_count(Cell *e)
 {
     if (e->source == SRC_VCAM) return VCAM.running ? (VCAM.recording ? 2 : 1) : 0;
+    /* one dot per build, so three packages compiling look like three */
+    if (e->source == SRC_BUILDS) return builds_count > 3 ? 3 : builds_count;
     return *e->out ? 1 : 0;
 }
 
@@ -6846,6 +7055,14 @@ static void usage(void)
 "                      monitor, stop sharing, show and move the webcam,\n"
 "                      step the camera resolution, record. NAME.src_path=\n"
 "                      finds vcam-ctl, for the two rows that shell out\n"
+"  NAME.source=builds  what lfs-pkgusr is building, out of cgroup v2 under\n"
+"                      /sys/fs/cgroup/builds. Gone when nothing builds;\n"
+"                      folded it is a dot per build. %n the account (a build\n"
+"                      in a chroot shows as 'p_gcc (chroot)'), %m memory now,\n"
+"                      %P its peak, %c cores, %p processes, %k how many\n"
+"                      builds, %o '+2' for the ones not shown, %f 'paused',\n"
+"                      %a every build on one line. NAME.src_path= reads\n"
+"                      another cgroup directory\n"
 "  NAME.source=cmus    swbr runs cmus-remote itself: playing and paused are\n"
 "                      read from it rather than guessed from the text, and\n"
 "                      the command, interval, slim=media and the mouse binds\n"
@@ -7243,6 +7460,8 @@ static int alert_test(const char *name)
     printf("player    %s\n", *cfg.alert_play ? cfg.alert_play : "(none)");
     printf("tone      %d Hz, %d ms, %d beeps (critical: adds 3), gain %d%%\n",
            cfg.alert_tone, cfg.alert_ms, cfg.alert_beeps, cfg.alert_gain);
+    printf("repeat    %d s of quiet between two tones; worse news ignores it\n",
+           cfg.alert_repeat_s);
     if (cfg.alert_vol_min > 0)
         printf("volume    lifted to at least %d%% for the tone, then put back\n",
                cfg.alert_vol_min);

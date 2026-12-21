@@ -73,7 +73,7 @@
 #include "sw_theme.h"
 
 #define APP_ID          "swbr"
-#define SWBR_VERSION  "0.15.0"
+#define SWBR_VERSION  "0.16.0"
 #ifndef SWBR_BUILD                 /* set by the Makefile: md5 of this file */
 #define SWBR_BUILD "unknown"
 #endif
@@ -1425,7 +1425,8 @@ static void cpu_sample(void)
  * `NAME.source=cmus` is the exception: swbr runs cmus-remote itself and reads
  * the answer, so whether something is playing is a fact rather than a guess
  * at what a script happened to print. */
-enum { SRC_CMD, SRC_CMUS, SRC_BATTERY, SRC_WINDOW, SRC_VCAM, SRC_BUILDS };
+enum { SRC_CMD, SRC_CMUS, SRC_BATTERY, SRC_WINDOW, SRC_VCAM, SRC_BUILDS,
+       SRC_AUTOFOLD };
 enum { PS_UNKNOWN = -1, PS_STOPPED = 0, PS_PAUSED = 1, PS_PLAYING = 2 };
 typedef struct {
     char  name[32];
@@ -1439,6 +1440,7 @@ typedef struct {
     char  src_path[256];         /* where to read it from, when that varies  */
     char  sock[128];             /* source=vcam: its socket, if not the usual */
     char  hover_fmt[192];        /* what to show while the pointer is on it  */
+    char  on_text[24], off_text[24];  /* the two faces of a toggle button    */
     char  hover_cmd[256];        /* ...or the output of this, run on hover   */
     int   hover_cal;             /* ...or a month, with today marked         */
     int   hover_click;           /* opened by clicking, not by pointing      */
@@ -1534,6 +1536,8 @@ typedef struct {
     /* collapse */
     char hide_key[32];
     int  hide_keycode, hover_keys, collapsed_px, anim_ms, signals, start_collapsed;
+    int  autofold_s;             /* fold again this long after unfolding */
+    int  autofold_start;         /* is the toggle on when swbr starts */
 
     /* mouse bindings, index = button number (1..9) */
     char bind[MAX_BINDS][512];
@@ -1631,6 +1635,8 @@ static void config_defaults(Config *c)
     c->anim_ms = 120;
     c->signals = 1;
     c->start_collapsed = 0;
+    c->autofold_s = 0;           /* off: the bar stays where it is put */
+    c->autofold_start = -1;      /* -1 = on whenever autofold_s is set */
 
     c->bg            = (Col){ 0x26, 0x31, 0x3f, 0xe6 };
     c->text          = (Col){ 0xe8, 0xe8, 0xe8, 0xff };
@@ -1724,6 +1730,8 @@ static void cell_set(Config *c, const char *name, const char *k, const char *v)
              !strcmp(k, "program"))
         str_set(e->src_path, sizeof(e->src_path), v);
     else if (!strcmp(k, "hover")) str_set(e->hover_fmt, sizeof(e->hover_fmt), v);
+    else if (!strcmp(k, "on_text")) str_set(e->on_text, sizeof(e->on_text), v);
+    else if (!strcmp(k, "off_text")) str_set(e->off_text, sizeof(e->off_text), v);
     else if (!strcmp(k, "hover_cmd")) str_set(e->hover_cmd, sizeof(e->hover_cmd), v);
     else if (!strcmp(k, "hover_cal")) e->hover_cal = atoi(v);
     else if (!strcmp(k, "hover_click")) e->hover_click = atoi(v);
@@ -1774,6 +1782,12 @@ static void cell_set(Config *c, const char *name, const char *k, const char *v)
             if (!e->interval) e->interval = 20;
             if (e->slim == SLIM_AUTO) e->slim = SLIM_BAR;
             if (e->slim_max <= e->slim_min) { e->slim_min = 0; e->slim_max = 100; }
+        } else if (!strcasecmp(v, "autofold")) {
+            e->source = SRC_AUTOFOLD;
+            e->cmd[0] = 0;
+            if (!e->interval) e->interval = 1;   /* only to tick a countdown */
+            if (!*e->bind[1]) str_set(e->bind[1], sizeof(e->bind[1]), ":autofold");
+            if (e->slim == SLIM_AUTO) e->slim = SLIM_PRESENCE;
         } else if (!strcasecmp(v, "builds") || !strcasecmp(v, "build")) {
             e->source = SRC_BUILDS;
             e->cmd[0] = 0;                       /* it reads cgroup files */
@@ -1930,6 +1944,8 @@ static void config_set(Config *c, const char *k, const char *v)
     else if (!strcmp(k, "anim_ms")) c->anim_ms = atoi(v);
     else if (!strcmp(k, "signals")) c->signals = atoi(v);
     else if (!strcmp(k, "start_collapsed")) c->start_collapsed = atoi(v);
+    else if (!strcmp(k, "autofold") || !strcmp(k, "autofold_s")) c->autofold_s = atoi(v);
+    else if (!strcmp(k, "autofold_start")) c->autofold_start = atoi(v);
     else if (!strncmp(k, "button", 6) && isdigit((unsigned char)k[6]) && !k[7]) {
         int b = k[6] - '0';
         if (b >= 1 && b < MAX_BINDS) str_set(c->bind[b], sizeof(c->bind[b]), v);
@@ -2788,7 +2804,13 @@ static Col msg_color(void)
     return msg_level >= 2 ? cfg.msg_error : (msg_level == 1 ? cfg.msg_warn : cfg.msg_info);
 }
 
-static int ctrl_req = 0;          /* 1 toggle, 2 fold, 3 unfold */
+static int ctrl_req = 0;          /* 1 toggle, 2 fold, 3 unfold, 4-6 autofold */
+/* Whether the bar folds itself again after autofold_s. A runtime switch, not
+ * a config value: the point of the button is to turn it off for as long as
+ * you are reading the bar, without editing anything. */
+static bool autofold_on;
+static bool autofold_held;        /* the pointer or a message is holding it */
+static int  autofold_left;        /* seconds until it folds, 0 = not counting */
 
 static bool msg_control(const char *t)
 {
@@ -2797,6 +2819,9 @@ static bool msg_control(const char *t)
     if (!strcasecmp(t, "toggle")) ctrl_req = 1;
     else if (!strcasecmp(t, "fold") || !strcasecmp(t, "slim")) ctrl_req = 2;
     else if (!strcasecmp(t, "unfold") || !strcasecmp(t, "full")) ctrl_req = 3;
+    else if (!strcasecmp(t, "autofold")) ctrl_req = 4;
+    else if (!strcasecmp(t, "autofold on")) ctrl_req = 5;
+    else if (!strcasecmp(t, "autofold off")) ctrl_req = 6;
     else fprintf(stderr, "swbr: unknown control ':%s'\n", t);
     return true;
 }
@@ -3083,7 +3108,21 @@ static void window_scan(const JV *node, const char *want, const char *ws,
         const char *id  = jstr(node, "app_id", "");
         const char *cls = jstr(jget(node, "window_properties"), "class", "");
         const char *nm  = jstr(node, "name", "");
-        if (strcasestr(id, want) || strcasestr(cls, want) || strcasestr(nm, want)) {
+        /* want is one name or a comma list of them: mpv,mpv-extended. Each is
+         * a substring match, so a single "mpv" already finds both — the list
+         * is for saying it out loud, and for two unrelated names. */
+        bool hit = false;
+        char names[192], *save = NULL;
+        str_set(names, sizeof(names), want);
+        /* strtok_r, not strtok: window_scan recurses, and a static cursor
+         * would be clobbered the moment the split outlives one node. */
+        for (char *tok = strtok_r(names, ",", &save); tok && !hit;
+             tok = strtok_r(NULL, ",", &save)) {
+            char *t = trim(tok);
+            if (!*t) continue;
+            if (strcasestr(id, t) || strcasestr(cls, t) || strcasestr(nm, t)) hit = true;
+        }
+        if (hit) {
             if (ws && *ws) {
                 char one[80];
                 snprintf(one, sizeof(one), "%s%s", *out ? "|" : "", ws);
@@ -3660,6 +3699,34 @@ static void window_read(Cell *e)
         expand_fmt(e->out_hover, sizeof(e->out_hover), e->hover_fmt, "nwc", vals);
 }
 
+/* The autofold button: one glyph that says whether the bar will fold itself
+ * again, and toggles it when clicked. It is its own source rather than a
+ * command cell because the state lives in swbr, and asking a shell script
+ * about swbr's own switch would be absurd. */
+static void autofold_read(Cell *e)
+{
+    /* autofold_left is kept by bar_autofold_check, which owns the clock. */
+    int left = autofold_on ? autofold_left : 0;
+
+    char secs[16], rem[16] = "";
+    snprintf(secs, sizeof(secs), "%d", cfg.autofold_s);
+    if (autofold_on && left > 0) snprintf(rem, sizeof(rem), "%d", left);
+
+    e->state = autofold_on ? PS_PLAYING : PS_STOPPED;
+    const char *icon = autofold_on ? (*e->on_text ? e->on_text : "⏱")
+                                   : (*e->off_text ? e->off_text : "∞");
+    const char *vals[] = { icon, secs, rem, autofold_on ? "on" : "off" };
+    expand_fmt(e->out, sizeof(e->out), *e->src_fmt ? e->src_fmt : "%i",
+               "isrt", vals);
+    if (*e->hover_fmt)
+        expand_fmt(e->out_hover, sizeof(e->out_hover), e->hover_fmt, "isrt", vals);
+    else if (cfg.autofold_s > 0)
+        snprintf(e->out_hover, sizeof(e->out_hover),
+                 autofold_on ? "folds itself after %d s — click to keep it open"
+                             : "stays open — click to fold it after %d s",
+                 cfg.autofold_s);
+}
+
 /* What the package manager is building, from cgroup v2.
  *
  * lfs-pkgusr puts every build in /sys/fs/cgroup/builds/<account>/, readable
@@ -4176,6 +4243,7 @@ static void cell_finish(Cell *e)
     if (e->source == SRC_WINDOW)  { window_read(e);  e->len = 0; return; }
     if (e->source == SRC_VCAM)    { vcam_read(e);    e->len = 0; return; }
     if (e->source == SRC_BUILDS)  { builds_read(e);  e->len = 0; return; }
+    if (e->source == SRC_AUTOFOLD){ autofold_read(e); e->len = 0; return; }
 
     char *t = trim(e->buf);
     for (char *q = t; *q; ++q) if (*q == '\n' || *q == '\r' || *q == '\t') *q = ' ';
@@ -4240,8 +4308,10 @@ static void cells_tick(void)
         if (e->next_run && (int32_t)(t - e->next_run) < 0) continue;
 
         if ((e->source == SRC_BATTERY || e->source == SRC_WINDOW ||
-             e->source == SRC_VCAM || e->source == SRC_BUILDS) && !*e->cmd) {
-            if (e->source == SRC_BUILDS)    builds_read(e);   /* no process */
+             e->source == SRC_VCAM || e->source == SRC_BUILDS ||
+             e->source == SRC_AUTOFOLD) && !*e->cmd) {
+            if (e->source == SRC_AUTOFOLD)  autofold_read(e); /* no process */
+            else if (e->source == SRC_BUILDS) builds_read(e);
             else if (e->source == SRC_WINDOW) window_read(e);
             else if (e->source == SRC_VCAM) {
                 str_set(VCAM_SOCK_SET, sizeof(VCAM_SOCK_SET), e->sock);
@@ -4381,6 +4451,7 @@ struct Bar {
 
     /* collapse state */
     bool collapsed;
+    uint32_t open_at;            /* when it was last unfolded, for autofold */
     float vis, anim_from, anim_to;
     uint32_t anim_start;
 
@@ -6332,6 +6403,7 @@ static void bar_render(Bar *b)
 
 static void bar_set_collapsed(Bar *b, bool c)
 {
+    if (!c && b->collapsed) b->open_at = now_ms();   /* the clock starts here */
     b->collapsed = c;
     b->anim_from = b->vis;
     b->anim_to = c ? 0.0f : 1.0f;
@@ -6428,6 +6500,7 @@ static void bar_create(Output *o)
     b->vis = cfg.start_collapsed ? 0.0f : 1.0f;
     b->anim_to = b->vis;
     b->collapsed = cfg.start_collapsed != 0;
+    b->open_at = now_ms();
 
     bool top = strcmp(cfg.position, "bottom") != 0;
     uint32_t layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP;
@@ -6635,6 +6708,32 @@ static void hover_slim_check(Bar *b)
     }
 }
 
+/* Fold the bar again a while after it was opened, so a bar opened for one
+ * glance does not stay out. It never folds under the pointer, and never on
+ * top of a message still being read — a battery warning that vanished early
+ * would be worse than a bar that stayed out. */
+static bool bar_autofold_check(Bar *b)
+{
+    if (!b) return false;
+    if (!autofold_on || cfg.autofold_s <= 0 || b->collapsed || b->hover_open) {
+        if (autofold_held) { autofold_held = false; cells_dirty = true; }
+        if (autofold_left) { autofold_left = 0; cells_dirty = true; }
+        return false;
+    }
+    bool hold = b->hovered || (msg_until && now_ms() < msg_until);
+    if (hold != autofold_held) { autofold_held = hold; cells_dirty = true; }
+    if (hold) { b->open_at = now_ms(); autofold_left = cfg.autofold_s; return false; }
+
+    uint32_t gone = (now_ms() - b->open_at) / 1000u;
+    int left = (int)gone >= cfg.autofold_s ? 0 : cfg.autofold_s - (int)gone;
+    if (left != autofold_left) { autofold_left = left; cells_dirty = true; }
+
+    if (now_ms() - b->open_at < (uint32_t)cfg.autofold_s * 1000u) return false;
+    bar_set_collapsed(b, true);
+    cells_dirty = true;                          /* the countdown is over */
+    return true;
+}
+
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t sx, wl_fixed_t sy)
 {
     (void)d; (void)p; (void)t;
@@ -6738,7 +6837,10 @@ static void bar_click(Bar *b, int button)
             Cell *e = &cfg.cell[b->chit[i].cell];
             if (cell_is_msg(e)) { msg_text[0] = 0; msg_until = 0; damage_all(); return; }
             if (button >= 1 && button < MAX_BINDS && *e->bind[button]) {
-                run_command(e->bind[button]);
+                /* :fold, :unfold, :toggle, :autofold — swbr's own, not a
+                 * command, so the button needs no shell and no swbr --msg */
+                if (e->bind[button][0] == ':') msg_control(e->bind[button]);
+                else run_command(e->bind[button]);
                 return;
             }
             break;
@@ -6754,8 +6856,10 @@ static void bar_click(Bar *b, int button)
         sway_cmd("workspace %s_on_output", button == 4 ? "prev" : "next");
         return;
     }
-    if (button >= 1 && button < MAX_BINDS && *cfg.bind[button])
-        run_command(cfg.bind[button]);
+    if (button >= 1 && button < MAX_BINDS && *cfg.bind[button]) {
+        if (cfg.bind[button][0] == ':') msg_control(cfg.bind[button]);
+        else run_command(cfg.bind[button]);
+    }
 }
 
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t,
@@ -7039,7 +7143,8 @@ static void usage(void)
 "                      the strip reuses the colour the cell's own text has\n"
 "  NAME.source=window  asks sway which workspaces have a window of\n"
 "                      NAME.program= and prints them: mpv [3|5]. %n the\n"
-"                      name, %w the workspaces, %c the count\n"
+"                      name, %w the workspaces, %c the count. The match is a\n"
+"                      substring, and program= takes a comma list\n"
 "  NAME.source=battery reads capacity and status out of /sys itself and\n"
 "                      prints 83+ while it is filling, 83- while it is not,\n"
 "                      83= when it is full. NAME.bat_path= points it at a\n"
@@ -7055,6 +7160,11 @@ static void usage(void)
 "                      monitor, stop sharing, show and move the webcam,\n"
 "                      step the camera resolution, record. NAME.src_path=\n"
 "                      finds vcam-ctl, for the two rows that shell out\n"
+"  NAME.source=autofold  the button for autofold=: one glyph saying whether\n"
+"                      the bar will fold itself, and a click to toggle it.\n"
+"                      NAME.on_text= / NAME.off_text= are its two faces,\n"
+"                      %i the glyph, %r seconds left, %s the timeout, %t\n"
+"                      on/off\n"
 "  NAME.source=builds  what lfs-pkgusr is building, out of cgroup v2 under\n"
 "                      /sys/fs/cgroup/builds. Gone when nothing builds;\n"
 "                      folded it is a dot per build. %n the account (a build\n"
@@ -7085,7 +7195,9 @@ static void usage(void)
 "  NAME.slim_min=0 NAME.slim_max=100   the range a gauge maps\n"
 "  NAME.slim_w=0       width in the folded strip, 0 = the mode's default\n"
 "  NAME.markup=1       parse pango markup in this cell's output\n"
-"  NAME.button1=CMD    click this cell\n"
+"  NAME.button1=CMD    click this cell. A value beginning with : is swbr's\n"
+"                      own, not a command: :fold :unfold :toggle :autofold\n"
+"                      (also :autofold on / off)\n"
 "  cell_gap=14 cell_inset=3 cell_radius=5\n"
 "  separator=  separator_color=5a6b7aff\n"
 "\n"
@@ -7133,10 +7245,16 @@ static void usage(void)
 "  slim_ws_slots=10    slots in the packed strip (slim_align=0); lined up, the\n"
 "                      strip is the open bar's own buttons\n""  slim_bar_segs=10    folded gauges are split into this many blocks\n""  slim_bar_gap=2      px between those blocks\n""  slim_bar_pad=3      px either side of a folded gauge\n""  slim_ws_w=0         folded slot width, 0 = its own button\n""  shrink_px=24 shrink_s=30   a floating bar ignores narrowing by less than\n""                      shrink_px, and waits shrink_s before a bigger one\n"
 "  start_collapsed=0\n"
+"  autofold=0          fold the bar again this many seconds after it was\n"
+"                      opened, 0 = never. Held off while the pointer is on\n"
+"                      it or a message is still up\n"
+"  autofold_start=     is the switch on at startup; default on when autofold\n"
+"                      is set at all\n"
 "  SIGUSR1 folds or unfolds every bar:  pkill -USR1 swbr\n"
 "\n"
 "mouse\n"
-"  button1..button9=CMD   shell command per button (1 left, 2 middle,\n"
+"  button1..button9=CMD   shell command per button, or one of swbr's own\n"
+"                         (:fold :unfold :toggle :autofold)   (1 left, 2 middle,\n"
 "                         3 right, 4/5 wheel, 6/7 tilt, 8/9 side)\n"
 "\n"
 "colors (#rrggbb or #rrggbbaa)\n"
@@ -7201,6 +7319,7 @@ static void dump_config(void)
     printf("\n# --- status (only when no cells are configured) ---\n");
     printf("# status_command=~/bin/sway_bar_status.sh\ninterval=%d\n", c.interval);
     printf("\n# --- folding ---\n");
+    printf("autofold=%d\n", c.autofold_s);
     printf("hide_key=%s\nhover_keys=%d\ncollapsed_px=%d\nanim_ms=%d\nsignals=%d\n"
            "slim_ws_slots=%d\nslim_bar_segs=%d\nslim_bar_gap=%d\nslim_bar_pad=%d\n"
            "slim_ws_w=%d\nshrink_px=%d\nshrink_s=%d\n"
@@ -7531,6 +7650,10 @@ int main(int argc, char **argv)
     config_defaults(&cfg);
     sw_shared_apply("swbr", config_set_shared, &cfg);   /* shared first */
     config_load(&cfg, cfgpath);                         /* our own wins  */
+    /* autofold_start=-1 means "on if a timeout was given at all", which is
+     * what someone who wrote autofold=20 meant. */
+    autofold_on = cfg.autofold_start >= 0 ? cfg.autofold_start != 0
+                                          : cfg.autofold_s > 0;
 
     for (int i = 1; i < argc; ++i) {               /* talk to a running bar */
         if (!strcmp(argv[i], "--msg") || !strcmp(argv[i], "-m")) {
@@ -7661,14 +7784,25 @@ int main(int argc, char **argv)
         if (cells_dirty) { cells_dirty = false; redraw = true; }
         if (msg_read()) redraw = true;
         if (ctrl_req) {
-            for (int i = 0; i < output_count; ++i) {
-                Bar *b = outputs[i].bar;
-                if (!b) continue;
-                bar_set_collapsed(b, ctrl_req == 1 ? !b->collapsed : ctrl_req == 2);
+            if (ctrl_req >= 4) {
+                autofold_on = ctrl_req == 4 ? !autofold_on : ctrl_req == 5;
+                /* Turning it on while the bar is open starts the clock now,
+                 * not from whenever it was opened. */
+                for (int i = 0; i < output_count; ++i)
+                    if (outputs[i].bar) outputs[i].bar->open_at = now_ms();
+                cells_dirty = true;              /* the button changed */
+            } else {
+                for (int i = 0; i < output_count; ++i) {
+                    Bar *b = outputs[i].bar;
+                    if (!b) continue;
+                    bar_set_collapsed(b, ctrl_req == 1 ? !b->collapsed : ctrl_req == 2);
+                }
             }
             ctrl_req = 0;
             redraw = true;
         }
+        for (int i = 0; i < output_count; ++i)
+            if (bar_autofold_check(outputs[i].bar)) redraw = true;
         if (msg_expiry_due()) redraw = true;
 
         wl_trace_tick();

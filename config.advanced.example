@@ -201,7 +201,13 @@ cmusui.button5=cmus_control next
 # --- volume ----------------------------------------------------------------
 cell=volume
 volume.cmd=alsa_control volume get
+                   # pipewire answers ALSA too, so this keeps working. Its
+                   # own way of asking, if you would rather:
+                   # volume.cmd=wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk '{printf "%.0f", $2*100}'
 volume.interval=2
+volume.button1=foot -e pulsemixer
+                   # click the percentage for the mixer. pulsemixer talks to
+                   # pipewire through its pulse interface; any terminal does
 volume.button2=alsa_control mute toggle
 volume.slim=bar
 volume.slim_w=56   # folded: a gauge needs room for its ten blocks, and this
@@ -221,7 +227,11 @@ docker.slim=presence   # folded: a block in the running colour, there only
 cell=mpv
 mpv.source=window  # asks sway which workspaces have an mpv window, no jq and
                    # no swaymsg. %n the name, %w the workspaces, %c how many
-mpv.program=mpv    # matched against app_id, the X11 class, then the title
+mpv.program=mpv,mpv-extended
+                   # matched against app_id, the X11 class, then the title.
+                   # A comma list matches any of them, and each one is a
+                   # substring — plain "mpv" already catches mpv-extended,
+                   # the list just says so out loud
 mpv.src_fmt=<span foreground="#19cb00">%n </span><span foreground="#3E98E7">[%w]</span>
 mpv.interval=3
 mpv.slim=presence      # same for mpv: started something in the background?
@@ -437,6 +447,27 @@ button6=cmus_control prev
 button7=cmus_control next
 
 # ---------------------------------------------------------------------------
+# --- fold itself again after a while ---------------------------------------
+# A bar opened for one glance should not stay out. autofold= is the wait in
+# seconds; 0 is off. It never folds while the pointer is on it, and never on
+# top of a message still being read.
+autofold=20
+# autofold_start=0  # the switch starts off, and the button turns it on
+
+# The button: one glyph on the far right, its own click target. The clock
+# face while it will fold itself, the lemniscate while it stays. Click
+# toggles it; the bind is swbr's own, so there is no command to write.
+cell=autoclose
+autoclose.source=autofold
+autoclose.min_w=24         # a comfortable target for a one-character cell
+autoclose.on_text=⏱
+autoclose.off_text=∞
+autoclose.fg=9fb3c8
+autoclose.slim=presence    # folded: a block while the timer is armed
+# autoclose.src_fmt=%i %r  # %r is the seconds left, if you want to watch it
+# autoclose.button3=:toggle  # right click folds it now
+
+# ---------------------------------------------------------------------------
 # LAYOUT — one line that places everything. Keep it last: it assigns group,
 # order and separators, overriding pos= and sep= above.
 #
@@ -446,7 +477,7 @@ button7=cmus_control next
 #   (..) glues items together with no separator between them.
 #   names are cell names plus the built-ins "workspaces" and "mode".
 # ---------------------------------------------------------------------------
-bar={workspaces,mode||(cmus,cmusui),volume,(docker,mpv),builds,vcam,clock,(cpu,temp),battery}
+bar={workspaces,mode||(cmus,cmusui),volume,(docker,mpv),builds,vcam,clock,(cpu,temp),battery,autoclose}
 
 # --- colors: #rrggbb or #rrggbbaa ------------------------------------------
 bg=26313fe6         # the bar itself

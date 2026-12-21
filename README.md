@@ -103,7 +103,10 @@ build is root's, so there is no click action; `lfs-helper builds` prints the
 same as text.
 
 **window** asks sway which workspaces have a window of `program=` and prints
-`mpv [3|5]`. Matched against the app id, the X11 class, then the title.
+`mpv [3|5]`. Matched against the app id, the X11 class, then the title, as a
+substring — so `mpv` also finds `mpv-extended`. `program=` takes a comma list
+(`mpv,mpv-extended`) when you would rather name them, or when two unrelated
+programs belong in one cell.
 `src_fmt`: `%n` the cell's name, `%w` the workspaces, `%c` the count.
 
 **vcam** is the virtual webcam that loops your camera through a filter and
@@ -208,6 +211,25 @@ give it a `slim_w` instead — on a gauge that wins over the alignment and grows
 about the cell's middle, which is what a two-digit battery needs.
 
 `signals=0` leaves a plain strip.
+
+### Folding itself again
+
+`autofold=20` folds the bar 20 seconds after it was opened, so a bar opened
+for one glance does not stay out. `0` is off. It never folds while the pointer
+is on it, and never on top of a message still being read — the clock restarts
+when the pointer leaves or the message goes, so a battery warning is never cut
+short.
+
+`source=autofold` is the button for it: one glyph that says whether the timer
+is armed and toggles it when clicked, `on_text`/`off_text` being its two faces.
+`%i` the glyph, `%r` the seconds left, `%s` the timeout, `%t` `on`/`off`. The
+switch is a runtime one — the point is to turn it off while you read the bar,
+not to edit anything — and `autofold_start=0` makes it start off.
+
+Any `buttonN=` beginning with `:` is swbr's own rather than a command:
+`:fold`, `:unfold`, `:toggle`, `:autofold`, `:autofold on`, `:autofold off`.
+The same words work through the fifo, so a sway binding can send
+`swbr --msg :autofold`.
 
 A floating bar (`min_width` > 0) sizes itself to its content. It grows at once,
 but ignores getting narrower by less than `shrink_px=24` and waits `shrink_s=30`

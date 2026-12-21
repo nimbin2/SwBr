@@ -1,35 +1,29 @@
-swbr 0.15.0: a builds cell, read straight from cgroup v2
+swbr 0.16.0: an autofold button, a mixer click, and program= as a list
 
-lfs-pkgusr puts every build in /sys/fs/cgroup/builds/<account>/, readable as
-a normal user, and the directory exists only while that build runs. So the
-cell is the directory listing: no root, no helper, and an empty builds/ means
-an idle machine and no cell at all.
+Three small things, two of them config.
 
-- source=builds prints "building p_gcc · 3.1 GiB · 9.8 cores", the busiest
-  build first with "+2" for the rest. Folded it is one dot per build, up to
-  three. hover= gets every build on one line.
-- Format keys: %n account, %m memory now, %P peak, %c cores, %p processes,
-  %k how many builds, %o the "+2", %f "paused", %a all of them.
-- A build in a chroot is named <account>-in-<dev.ino>; shown as
-  "p_gcc (chroot)". The suffix is only taken as an identity when it is digits
-  and a dot, so an account whose own name holds "-in-" is left alone.
-- Cores is the rise in cpu.stat's usage_usec over the poll. On the first
-  sight of a build there is nothing to subtract, so it is the average since
-  the cgroup was made rather than 0.0 for an interval.
-- A directory that vanishes between listing and reading is a build that
-  ended: it is skipped, not an error. The per-build counters are dropped when
-  the build goes, so a long run does not collect every package ever built.
-- No click action: pausing is root's. config.advanced.example shows the
-  button1= line for anyone who gives themselves a sudoers rule for
-  `lfs-helper builds --pause`.
-- src_path= reads another cgroup directory, which is also how this was
-  tested without a build running.
-
-Also: alert_repeat_s was only reachable as a cell key, not at the top level
-where it is documented. Fixed, and --alert-test now reports it.
-
-Apps are deliberately not in cgroups and bubblewrap leaves the pids sway
-reports unchanged, so the workspace load dots and swov need nothing.
+- autofold=20 folds the bar again 20 s after it was opened, so a bar opened
+  for one glance does not stay out. It never folds while the pointer is on
+  it, and never on top of a message still being read: the clock restarts when
+  the pointer leaves or the message goes, so a battery warning is not cut
+  short. 0 is off.
+- source=autofold is the button for it — one glyph saying whether the timer
+  is armed, a click to toggle. on_text/off_text are its two faces; %i the
+  glyph, %r the seconds left, %s the timeout, %t on/off. The switch is a
+  runtime one, since the point is to turn it off while reading the bar, not
+  to edit a file; autofold_start=0 makes it start off.
+- Any buttonN= beginning with ':' is swbr's own rather than a shell command:
+  :fold, :unfold, :toggle, :autofold, :autofold on|off. The same words
+  already worked through the fifo, so a sway binding can send
+  `swbr --msg :autofold`; now a cell can carry one without a shell at all.
+- window source: program= takes a comma list, mpv,mpv-extended. The match
+  was already a substring, so a plain "mpv" found mpv-extended on its own —
+  the list is for saying it out loud and for two unrelated programs in one
+  cell. Split with strtok_r, because window_scan recurses.
+- config.advanced.example: volume.button1=foot -e pulsemixer opens the mixer
+  on a click, with the wpctl way of reading the level noted beside the ALSA
+  one (pipewire answers both); mpv.program names both binaries; the autoclose
+  cell sits at the right end of the bar.
 
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01SuAfijAAYjLpcVwhCq3AF4

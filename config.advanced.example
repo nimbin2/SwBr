@@ -167,7 +167,11 @@ cmus.source=cmus   # swbr runs cmus-remote itself: no script, and playing vs
 cmus.cmus_fmt=%n   # just Artist — Title; %i is the icon, %a %t %s also work
 cmus.interval=2
 cmus.scroll=1      # text cell: cut with ".." and scroll it while hovered
-cmus.min_w=210     # fixed slot, so nothing else on the bar ever shifts
+cmus.hide_empty=1  # no cmus, no cell. Without this the background box below
+                   # is drawn over an empty string, which is a grey rounded
+                   # rectangle sitting in the bar all day
+cmus.min_w=160     # fixed slot while it is there, so a change of title does
+                   # not shift the rest of the bar
 cmus.align=left
 cmus.pad=10        # breathing room inside the background box
 cmus.bg=ffffff14   # a faint lighter panel, not a solid block
@@ -183,8 +187,16 @@ cell=cmusui
 cmusui.source=cmus  # the same source, laid out as just the icon
 cmusui.cmus_fmt=%i  # ▶ while playing, ⏸ while paused, following the real state
 cmusui.interval=2
-cmusui.empty=♪     # cmus not running: still a button, click it to start
-cmusui.min_w=38    # never shrinks, never truncates
+cmusui.hide_empty=1
+                   # goes with cmus above: the pair appears and disappears
+                   # together. It used to carry `cmusui.empty=♪` so there was
+                   # always a button to start cmus — but U+266A is in neither
+                   # Noto Sans nor Noto Sans Mono, so it drew nothing inside
+                   # its background box: the other half of that grey
+                   # rectangle. Want the launcher back? Use a character the
+                   # font has — `cmusui.empty=▶` or `cmusui.empty=M` — and
+                   # drop the hide_empty above
+cmusui.min_w=28    # never shrinks, never truncates
 cmusui.align=center
 cmusui.pad=4
 cmusui.bg=ffffff14
@@ -224,18 +236,17 @@ docker.sep=0
 docker.slim=presence   # folded: a block in the running colour, there only
                        # while dockerd is, so a glance says it is up
 
-cell=mpv
-mpv.source=window  # asks sway which workspaces have an mpv window, no jq and
-                   # no swaymsg. %n the name, %w the workspaces, %c how many
-mpv.program=mpv,mpv-extended
-                   # matched against app_id, the X11 class, then the title.
-                   # A comma list matches any of them, and each one is a
-                   # substring — plain "mpv" already catches mpv-extended,
-                   # the list just says so out loud
-mpv.src_fmt=<span foreground="#19cb00">%n </span><span foreground="#3E98E7">[%w]</span>
-mpv.interval=3
-mpv.slim=presence      # same for mpv: started something in the background?
-mpv.slim_color=3ea6ff  # its own colour, so you can tell the two apart
+# mpv had a cell of its own here. It says the same thing in less room as a
+# mark on the workspace button (ws_mark, up with the workspace settings), so
+# the cell is gone and "mpv" is out of the bar= line. Put it back by
+# uncommenting this and adding mpv to bar=.
+# cell=mpv
+# mpv.source=window
+# mpv.program=mpv,mpv-extended
+# mpv.src_fmt=<span foreground="#19cb00">%n </span><span foreground="#3E98E7">[%w]</span>
+# mpv.interval=3
+# mpv.slim=presence
+# mpv.slim_color=3ea6ff
 
 # --- vcam, the virtual webcam ----------------------------------------------
 # Only there while vcam is: no vcam, no cell, not even an empty box. swbr
@@ -449,9 +460,9 @@ button7=cmus_control next
 # ---------------------------------------------------------------------------
 # --- fold itself again after a while ---------------------------------------
 # A bar opened for one glance should not stay out. autofold= is the wait in
-# seconds; 0 is off. It never folds while the pointer is on it, and never on
+# seconds, counted from when it opened; 0 is off. It never folds while the pointer is on it, and never on
 # top of a message still being read.
-autofold=20
+autofold=10
 # autofold_start=0  # the switch starts off, and the button turns it on
 
 # The button: one glyph on the far right, its own click target. The clock
@@ -459,9 +470,14 @@ autofold=20
 # toggles it; the bind is swbr's own, so there is no command to write.
 cell=autoclose
 autoclose.source=autofold
-autoclose.min_w=24         # a comfortable target for a one-character cell
-autoclose.on_text=⏱
-autoclose.off_text=∞
+autoclose.on_text=●        # a filled circle while it will fold itself,
+autoclose.off_text=○       # a hollow one while it stays open.
+                           # ⏱ and ∞ read better but live in no ordinary UI
+                           # font, and a codepoint the font lacks is drawn as
+                           # nothing with its width still spent — which looks
+                           # exactly like an invisible cell with fat padding.
+                           # swbr falls back on its own if you ask for one
+                           # anyway; `swbr --probe` names what it cannot draw
 autoclose.fg=9fb3c8
 autoclose.slim=presence    # folded: a block while the timer is armed
 # autoclose.src_fmt=%i %r  # %r is the seconds left, if you want to watch it
@@ -477,7 +493,7 @@ autoclose.slim=presence    # folded: a block while the timer is armed
 #   (..) glues items together with no separator between them.
 #   names are cell names plus the built-ins "workspaces" and "mode".
 # ---------------------------------------------------------------------------
-bar={workspaces,mode||(cmus,cmusui),volume,(docker,mpv),builds,vcam,clock,(cpu,temp),battery,autoclose}
+bar={workspaces,mode||(cmus,cmusui),volume,docker,builds,vcam,clock,(cpu,temp),battery,autoclose}
 
 # --- colors: #rrggbb or #rrggbbaa ------------------------------------------
 bg=26313fe6         # the bar itself
@@ -500,6 +516,29 @@ ws_cpu_wash=45     # and the whole button tinted in the same colour, up to
                    # looking for. 0 = dots only. The focused workspace keeps
                    # its own colour whatever it is doing
 ws_cpu_interval=3  # seconds between samples
+
+# --- marks on the workspace button -----------------------------------------
+# Down the left edge, opposite the load dots. Both are drawn, not written, so
+# no font can fail to have them.
+ws_mark=mpv,mpv-extended
+                   # a small triangle on any workspace holding a window of
+                   # one of these. Substring match on app_id, the X11 class,
+                   # then the title — the same rule as source=window. Costs
+                   # one more pass over the sway tree swbr already has
+ws_mark_color=19cb00
+
+# A disc on whichever workspace the sound is coming from. This one does cost
+# a process: pipewire is the only one who knows, so it is asked every
+# ws_audio_interval seconds and read without blocking, like a cell. Set
+# ws_audio=0 if that is a process too many.
+ws_audio=1
+ws_audio_interval=3
+ws_audio_color=3ea6ff
+# ws_audio_cmd=pactl list sink-inputs
+                   # the default. Any command whose output holds
+                   # `application.process.id = "N"` and `Corked:` lines will
+                   # do; the pid is traced up to the window that owns it, the
+                   # same walk the load dots use
 # tree_min_s=5     # the load dots and source=window cells need sway's tree.
                    # It is fetched only when sway reports a change, and never
                    # more often than this. no_tree=1 stops asking entirely

@@ -79,7 +79,9 @@ paused are facts rather than a guess at what a script printed. Prints
 `▶ Artist — Title` or `⏸ …`, nothing when cmus is stopped. Left click toggles
 pause, middle skips forward, right goes back. `cmus_fmt`: `%i` icon, `%n`
 artist — title, `%a`, `%t`, `%s`; default `%i %n`. Two cells work — one `%i`,
-one `%n` — if you want the icon separate from the title.
+one `%n` — if you want the icon separate from the title. Set `hide_empty=1` on
+both, or a cell with a `bg=` draws its background box around nothing whenever
+cmus is not running.
 
 **battery** reads `/run/syswatch/battery`, the service's own `key=value`
 sample, and falls back to `/sys/class/power_supply` when that file is missing
@@ -221,7 +223,11 @@ when the pointer leaves or the message goes, so a battery warning is never cut
 short.
 
 `source=autofold` is the button for it: one glyph that says whether the timer
-is armed and toggles it when clicked, `on_text`/`off_text` being its two faces.
+is armed and toggles it when clicked, `on_text`/`off_text` being its two faces
+(`●`/`○` by default). A codepoint the font does not have is drawn as nothing
+with its width still spent, which looks exactly like an invisible cell with
+too much padding — so the button falls back to a circle and then to ASCII, and
+`swbr --probe` names any codepoint a cell cannot draw.
 `%i` the glyph, `%r` the seconds left, `%s` the timeout, `%t` `on`/`off`. The
 switch is a runtime one — the point is to turn it off while you read the bar,
 not to edit anything — and `autofold_start=0` makes it start off.
@@ -369,6 +375,42 @@ the shell's own EXIT trap, so it happens even if the alert is killed part way
 through. ALSA has no per-stream volume, so this is the master control: other
 audio is louder for the second or two the tone lasts. A muted output stays
 muted; append `unmute` to the set command if you would rather it spoke anyway.
+
+## Glyphs the font does not have
+
+A codepoint missing from both `font` and `font_alt` is drawn as a blank
+half-em: the width is spent, nothing appears. A cell with a `bg=` then looks
+like an empty rounded rectangle, and one without looks like fat padding around
+nothing. swbr picks its own icons from a list and takes the first the font can
+draw — `⏸` falls back to `‖`, `●`/`○` to `*`/`-` — but text you set is used as
+written. `swbr --probe` names what cannot be drawn:
+
+```
+cell autoclose  iv=1   min_w=0    sep=1  '⏱'
+            !! the font cannot draw U+23F1 — it comes out blank, with the width still spent
+```
+
+Noto Sans Mono, a common choice, has no `♪` (U+266A), `⏸` (U+23F8) or `⏱`
+(U+23F1); Noto Sans has none of `▶ ● ○ ∞` either. `‖`, `▮`, `■`, `▶` and the
+geometric shapes are safe in most text fonts.
+
+## Marks on a workspace
+
+Down the left edge of a workspace button, opposite the load dots. Both are
+drawn rather than written, so no font can fail to have them.
+
+`ws_mark=mpv,mpv-extended` puts a small triangle on every workspace holding a
+window of one of those — the same substring match as `source=window`, over the
+sway tree swbr already has, so it costs nothing. `ws_mark_color=` is its
+colour. It says what a `source=window` cell says, in a tenth of the room.
+
+`ws_audio=1` puts a disc on whichever workspace the sound is coming from. That
+one does cost a process: pipewire is the only one who knows, so `ws_audio_cmd`
+(`pactl list sink-inputs` by default) runs every `ws_audio_interval=3` seconds
+and is read without blocking, like a cell. Streams marked `Corked: yes` are
+paused and do not count. Each stream's pid is traced up its parents to the
+window that owns it — the same walk the load dots use — so sound from a
+browser tab marks the browser's workspace.
 
 ## Load per workspace
 

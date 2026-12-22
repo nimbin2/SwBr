@@ -73,7 +73,7 @@
 #include "sw_theme.h"
 
 #define APP_ID          "swbr"
-#define SWBR_VERSION  "0.16.0"
+#define SWBR_VERSION  "0.17.1"
 #ifndef SWBR_BUILD                 /* set by the Makefile: md5 of this file */
 #define SWBR_BUILD "unknown"
 #endif
@@ -1551,6 +1551,12 @@ typedef struct {
     int no_tree;                 /* never ask sway for the whole tree    */
     int tree_min_s;              /* and never more often than this       */
     int ws_cpu;                  /* the load dot on a workspace button   */
+    char ws_mark[192];           /* programs that get a mark on their ws  */
+    Col  ws_mark_col;  int ws_mark_set;
+    int  ws_audio;               /* mark the workspace the sound is from  */
+    int  ws_audio_interval;
+    char ws_audio_cmd[256];
+    Col  ws_audio_col; int ws_audio_set;
     int ws_cpu_interval;         /* seconds between samples              */
     float ws_cpu_idle;           /* under this, nothing is happening at all */
     float ws_cpu_min, ws_cpu_full;  /* the scale, in cores                  */
@@ -1655,6 +1661,8 @@ static void config_defaults(Config *c)
     c->slim_align      = 1;
     c->tree_min_s      = 5;
     c->ws_cpu          = 1;
+    c->ws_audio_interval = 3;    /* asking pipewire costs a process */
+    str_set(c->ws_audio_cmd, sizeof(c->ws_audio_cmd), "pactl list sink-inputs");
     c->ws_cpu_interval = 3;
     c->ws_cpu_idle     = 0.01f;   /* one percent of one core */
     c->ws_cpu_min      = 0.25f;   /* a quarter of one core */
@@ -1968,6 +1976,12 @@ static void config_set(Config *c, const char *k, const char *v)
     else if (!strcmp(k, "no_tree")) c->no_tree = atoi(v);
     else if (!strcmp(k, "tree_min_s")) c->tree_min_s = atoi(v);
     else if (!strcmp(k, "ws_cpu")) c->ws_cpu = atoi(v);
+    else if (!strcmp(k, "ws_mark")) str_set(c->ws_mark, sizeof(c->ws_mark), v);
+    else if (!strcmp(k, "ws_mark_color")) { parse_color(v, &c->ws_mark_col); c->ws_mark_set = 1; }
+    else if (!strcmp(k, "ws_audio")) c->ws_audio = atoi(v);
+    else if (!strcmp(k, "ws_audio_interval")) c->ws_audio_interval = atoi(v);
+    else if (!strcmp(k, "ws_audio_cmd")) str_set(c->ws_audio_cmd, sizeof(c->ws_audio_cmd), v);
+    else if (!strcmp(k, "ws_audio_color")) { parse_color(v, &c->ws_audio_col); c->ws_audio_set = 1; }
     else if (!strcmp(k, "ws_cpu_interval")) c->ws_cpu_interval = atoi(v);
     else if (!strcmp(k, "ws_cpu_idle")) c->ws_cpu_idle = (float)atof(v);
     else if (!strcmp(k, "ws_cpu_min")) c->ws_cpu_min = (float)atof(v);
@@ -1980,7 +1994,10 @@ static void config_set(Config *c, const char *k, const char *v)
     else if (!strcmp(k, "ws_urgent_fg")) parse_color(v, &c->ws_urgent_fg);
     else if (!strcmp(k, "mode_bg")) parse_color(v, &c->mode_bg);
     else if (!strcmp(k, "mode_fg")) parse_color(v, &c->mode_fg);
-    else fprintf(stderr, "swbr: unknown key '%s'\n", k);
+    /* Name the version: a config that came with a newer swbr than the one
+     * installed is otherwise a silent mystery — the keys simply do nothing. */
+    else fprintf(stderr, "swbr: unknown key '%s' (this is swbr " SWBR_VERSION
+                         ", the config may be for a newer one)\n", k);
 }
 
 /* Cut a trailing "  # comment" off a value. Quotes are respected, so the
@@ -2241,6 +2258,43 @@ static Font *font_get(int px)
     if (f->ascent <= 0) { f->ascent = (float)px * 0.8f; f->lineh = (float)px; }
     glyph_tab_init(f, 256);
     return f;
+}
+
+/* Whether anything would actually be drawn. A codepoint in neither font gets
+ * a blank half-em, which on a one-glyph button looks exactly like a cell that
+ * is there but empty with too much padding — so a button picks text it can
+ * be seen in, and --probe says when a cell cannot be drawn at all. */
+static bool font_has_cp(unsigned cp)
+{
+    if (cp == ' ') return true;
+    if (font_pri.ok && stbtt_FindGlyphIndex(&font_pri.info, (int)cp)) return true;
+    if (font_alt.ok && stbtt_FindGlyphIndex(&font_alt.info, (int)cp)) return true;
+    return false;
+}
+
+static unsigned utf8_next(const char **p);
+
+static bool font_has_text(const char *t)
+{
+    if (!t || !*t) return false;
+    bool any = false;
+    for (const char *p = t; *p;) {
+        unsigned cp = utf8_next(&p);
+        if (!cp) break;
+        if (cp == ' ') continue;
+        if (!font_has_cp(cp)) return false;
+        any = true;
+    }
+    return any;
+}
+
+/* The first of these the font can actually draw. The last is the answer when
+ * none of them can, so it should be ASCII. */
+static const char *pick_glyph(const char *const *opts, int n)
+{
+    for (int i = 0; i < n - 1; ++i)
+        if (opts[i] && *opts[i] && font_has_text(opts[i])) return opts[i];
+    return opts[n - 1];
 }
 
 static unsigned utf8_next(const char **p)
@@ -3066,7 +3120,14 @@ static void cmus_parse(Cell *e)
 
     /* ▶ while playing, ⏸ while paused — the icon is the state, so it is right
      * whether or not the player prints one */
-    const char *icon = e->state == PS_PLAYING ? "\xe2\x96\xb6" : "\xe2\x8f\xb8";
+    /* U+23F8 (⏸) is in neither Noto Sans nor Noto Sans Mono, and a codepoint
+     * the font lacks is drawn as nothing at all — a paused player looked like
+     * an empty box. U+2016 (‖) is in every text font there is. */
+    static const char *play_opt[]  = { "\xe2\x96\xb6", "\xe2\x96\xb8", ">" };
+    static const char *pause_opt[] = { "\xe2\x8f\xb8", "\xe2\x80\x96", "||" };
+    const char *icon = e->state == PS_PLAYING
+        ? pick_glyph(play_opt,  (int)(sizeof play_opt  / sizeof *play_opt))
+        : pick_glyph(pause_opt, (int)(sizeof pause_opt / sizeof *pause_opt));
 
     char name[600];
     if (*artist && *title) snprintf(name, sizeof(name), "%s — %s", artist, title);
@@ -3713,8 +3774,12 @@ static void autofold_read(Cell *e)
     if (autofold_on && left > 0) snprintf(rem, sizeof(rem), "%d", left);
 
     e->state = autofold_on ? PS_PLAYING : PS_STOPPED;
-    const char *icon = autofold_on ? (*e->on_text ? e->on_text : "⏱")
-                                   : (*e->off_text ? e->off_text : "∞");
+    /* ⏱ and ∞ read best but live in no ordinary UI font, and a codepoint the
+     * font lacks is drawn as nothing at all. So: what was asked for, else a
+     * filled or hollow circle, else ASCII that cannot fail. */
+    const char *on_opt[]  = { e->on_text,  "\xe2\x97\x8f", "*" };
+    const char *off_opt[] = { e->off_text, "\xe2\x97\x8b", "-" };
+    const char *icon = autofold_on ? pick_glyph(on_opt, 3) : pick_glyph(off_opt, 3);
     const char *vals[] = { icon, secs, rem, autofold_on ? "on" : "off" };
     expand_fmt(e->out, sizeof(e->out), *e->src_fmt ? e->src_fmt : "%i",
                "isrt", vals);
@@ -4963,6 +5028,186 @@ static void dot_column(Canvas *cv, float x, float y, float w, float h,
     }
 }
 
+/* ------------------------------------------------------- workspace marks */
+/* Two small things drawn on the left edge of a workspace button: a mark for
+ * "a window of this program lives here" (ws_mark=mpv), and one for "the
+ * sound is coming from here". Both are drawn, not written, so no font can
+ * fail to have them. */
+static bool ws_has_mark[MAX_WORKSPACES];
+static bool ws_has_audio[MAX_WORKSPACES];
+
+/* The tree is already cached and already walked for other reasons, so this
+ * costs one more pass over it and no process at all. */
+static void ws_mark_scan(const JV *node, int ws_idx)
+{
+    if (!node || node->type != J_OBJ) return;
+    if (!strcmp(jstr(node, "type", ""), "workspace")) {
+        const char *name = jstr(node, "name", "");
+        ws_idx = -1;
+        for (int i = 0; i < ws_count; ++i)
+            if (!strcmp(ws_list[i].name, name)) { ws_idx = i; break; }
+    }
+    if (ws_idx >= 0 && ws_idx < MAX_WORKSPACES && !ws_has_mark[ws_idx]) {
+        const char *id  = jstr(node, "app_id", "");
+        const char *nm  = jstr(node, "name", "");
+        const JV   *wp  = jget(node, "window_properties");
+        const char *cls = wp ? jstr(wp, "class", "") : "";
+        char names[192], *save = NULL;
+        str_set(names, sizeof(names), cfg.ws_mark);
+        for (char *tok = strtok_r(names, ",", &save); tok;
+             tok = strtok_r(NULL, ",", &save)) {
+            char *t = trim(tok);
+            if (!*t) continue;
+            if (strcasestr(id, t) || strcasestr(cls, t) || strcasestr(nm, t)) {
+                ws_has_mark[ws_idx] = true;
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < node->count; ++i) {
+        JV *kid = node->items[i];
+        if (!kid) continue;
+        if (kid->type == J_ARR)
+            for (int j = 0; j < kid->count; ++j) ws_mark_scan(kid->items[j], ws_idx);
+        else if (kid->type == J_OBJ)
+            ws_mark_scan(kid, ws_idx);
+    }
+}
+
+static void ws_marks_update(void)
+{
+    for (int i = 0; i < MAX_WORKSPACES; ++i) ws_has_mark[i] = false;
+    if (!*cfg.ws_mark) return;
+    const JV *tree = sway_tree_cached();
+    if (tree) ws_mark_scan(tree, -1);
+}
+
+/* ---- which workspace the sound is coming from ----
+ *
+ * pipewire is the only one who knows, and asking costs a process, so it is
+ * asked on its own slow clock and read without blocking, like a cell. The
+ * answer is a list of pids; the workspace is then whichever window the pid
+ * descends from, which is the same walk the load dots do. */
+static pid_t    audio_pid = -1;
+static int      audio_fd = -1;
+static char     audio_buf[16384];
+static size_t   audio_len;
+static uint32_t audio_next;
+
+static int audio_ws_of_pid(int pid)
+{
+    for (int hop = 0; hop < 24 && pid > 1; ++hop) {
+        for (int i = 0; i < cpu_nwin; ++i)
+            if (cpu_win[i].pid == pid) return cpu_win[i].ws;
+        int ppid = 0;
+        unsigned long long a, b;
+        if (!proc_stat_of(pid, &ppid, &a, &b)) return -1;
+        pid = ppid;
+    }
+    return -1;
+}
+
+/* `pactl list sink-inputs`: a block per stream, and in it the pid that owns
+ * it and whether it is corked — paused, which is not playing. */
+static void audio_parse(void)
+{
+    const JV *tree = sway_tree_cached();
+    if (!tree) return;
+    cpu_nwin = 0;
+    cpu_collect_windows(tree, -1);
+
+    for (int i = 0; i < MAX_WORKSPACES; ++i) ws_has_audio[i] = false;
+
+    int pid = 0;
+    bool corked = false;
+    char *save = NULL;
+    for (char *line = strtok_r(audio_buf, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        char *t = trim(line);
+        if (!strncasecmp(t, "Sink Input #", 12)) {       /* a new block */
+            if (pid > 0 && !corked) {
+                int ws = audio_ws_of_pid(pid);
+                if (ws >= 0 && ws < MAX_WORKSPACES) ws_has_audio[ws] = true;
+            }
+            pid = 0;
+            corked = false;
+            continue;
+        }
+        if (!strncasecmp(t, "Corked:", 7)) corked = strcasestr(t, "yes") != NULL;
+        else if (strstr(t, "application.process.id")) {
+            const char *q = strchr(t, '"');
+            if (q) pid = atoi(q + 1);
+        }
+    }
+    if (pid > 0 && !corked) {                            /* the last block */
+        int ws = audio_ws_of_pid(pid);
+        if (ws >= 0 && ws < MAX_WORKSPACES) ws_has_audio[ws] = true;
+    }
+}
+
+static void audio_tick(void)
+{
+    if (!cfg.ws_audio || !*cfg.ws_audio_cmd) return;
+    if (audio_fd >= 0) {
+        for (;;) {
+            ssize_t r = read(audio_fd, audio_buf + audio_len,
+                             sizeof(audio_buf) - audio_len - 1);
+            if (r < 0) { if (errno == EINTR) continue; break; }
+            if (r == 0) {
+                audio_buf[audio_len] = 0;
+                audio_parse();
+                close(audio_fd);
+                audio_fd = -1;
+                if (audio_pid > 0) { waitpid(audio_pid, NULL, 0); audio_pid = -1; }
+                audio_next = now_ms() + (uint32_t)
+                    (cfg.ws_audio_interval > 0 ? cfg.ws_audio_interval : 3) * 1000u;
+                break;
+            }
+            audio_len += (size_t)r;
+            if (audio_len >= sizeof(audio_buf) - 1) break;   /* enough */
+        }
+        return;
+    }
+    if (audio_next && now_ms() < audio_next) return;
+
+    int fds[2];
+    if (pipe(fds) < 0) return;
+    pid_t p = fork();
+    if (p < 0) { close(fds[0]); close(fds[1]); return; }
+    if (p == 0) {
+        close(fds[0]);
+        dup2(fds[1], STDOUT_FILENO);
+        if (fds[1] != STDOUT_FILENO) close(fds[1]);
+        int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) { dup2(null, STDERR_FILENO); close(null); }
+        setsid();
+        execl("/bin/sh", "sh", "-c", cfg.ws_audio_cmd, (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    int fl = fcntl(fds[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+    audio_fd = fds[0];
+    audio_pid = p;
+    audio_len = 0;
+    audio_next = now_ms() + 30000u;              /* if it hangs, try again */
+}
+
+/* A right-pointing triangle, row by row: eight rects for an eight pixel mark,
+ * which is cheaper than it sounds and needs no new rasteriser. */
+static void mark_play(Canvas *cv, float x, float y, float w, float h, Col c)
+{
+    int rows = (int)(h + 0.5f);
+    if (rows < 2) rows = 2;
+    for (int i = 0; i < rows; ++i) {
+        float t = (float)i / (float)(rows - 1);          /* 0..1 down */
+        float k = t <= 0.5f ? t * 2.0f : (1.0f - t) * 2.0f;
+        float rw = w * k;
+        if (rw < 0.6f) continue;
+        fill_rect(cv, x, y + (float)i, rw, 1.0f, c);
+    }
+}
+
 /* How busy, as a colour: quiet green through the accent into urgent. Nothing
  * at all below ws_cpu_min, so an idle bar stays clean. */
 /* How busy, and whether it is only busy on one core.
@@ -5403,6 +5648,31 @@ static void ws_block_draw(Canvas *cv, Bar *b, Font *f, float x, float y0,
             float base2 = baseline_for(wf, by, bh, s) - 1.5f * s;
             text_draw(cv, wf, x + (bwid - tw) * 0.5f, base2,
                       col_scale_alpha(fg, bfade * 0.72f), w->label);
+        }
+
+        /* Down the left edge, opposite the load dots: a triangle for a
+         * window of a watched program, a disc for sound coming from here.
+         * Drawn rather than written — a glyph the font lacks would be an
+         * invisible mark, which is worse than none. */
+        if (i >= 0 && i < MAX_WORKSPACES && (ws_has_mark[i] || ws_has_audio[i])) {
+            float mw  = clampf(3.0f * s, 2.0f, 5.0f);
+            float pad = 3.0f * s;
+            int   n   = (ws_has_mark[i] ? 1 : 0) + (ws_has_audio[i] ? 1 : 0);
+            float gap = 2.0f * s;
+            float each = mw + 1.0f * s;
+            float all = (float)n * each + (float)(n - 1) * gap;
+            float my = by + (bh - all) * 0.5f;
+            Col mc = cfg.ws_mark_set ? cfg.ws_mark_col : cfg.accent;
+            Col ac = cfg.ws_audio_set ? cfg.ws_audio_col : cfg.accent;
+            if (!cfg.ws_mark_set)  mc = col_mix(cfg.text, cfg.accent, 0.75f);
+            if (!cfg.ws_audio_set) ac = col_mix(cfg.text, cfg.accent, 0.35f);
+            if (ws_has_mark[i]) {
+                mark_play(cv, x + pad, my, mw, each, col_scale_alpha(mc, bfade));
+                my += each + gap;
+            }
+            if (ws_has_audio[i])
+                fill_round(cv, x + pad, my, mw, mw, mw * 0.5f, mw * 0.5f,
+                           mw * 0.5f, mw * 0.5f, col_scale_alpha(ac, bfade));
         }
 
         if (busy) {
@@ -7245,6 +7515,14 @@ static void usage(void)
 "  slim_ws_slots=10    slots in the packed strip (slim_align=0); lined up, the\n"
 "                      strip is the open bar's own buttons\n""  slim_bar_segs=10    folded gauges are split into this many blocks\n""  slim_bar_gap=2      px between those blocks\n""  slim_bar_pad=3      px either side of a folded gauge\n""  slim_ws_w=0         folded slot width, 0 = its own button\n""  shrink_px=24 shrink_s=30   a floating bar ignores narrowing by less than\n""                      shrink_px, and waits shrink_s before a bigger one\n"
 "  start_collapsed=0\n"
+"  ws_mark=mpv,code    a small triangle on every workspace holding a window\n"
+"                      of one of these; ws_mark_color= its colour. Matched\n"
+"                      as a substring on app_id, the X11 class, then the\n"
+"                      title. Free: the sway tree is already here\n"
+"  ws_audio=0          a disc on the workspace the sound is coming from.\n"
+"                      ws_audio_cmd= is how to ask (pactl list sink-inputs),\n"
+"                      every ws_audio_interval=3 seconds, read without\n"
+"                      blocking. This one costs a process per sample\n"
 "  autofold=0          fold the bar again this many seconds after it was\n"
 "                      opened, 0 = never. Held off while the pointer is on\n"
 "                      it or a message is still up\n"
@@ -7485,10 +7763,34 @@ static void probe_report(void)
             }
         }
 
+    if (*cfg.ws_mark || cfg.ws_audio) {
+        ws_marks_update();
+        printf("ws marks    ws_mark='%s' ws_audio=%d\n", cfg.ws_mark, cfg.ws_audio);
+        for (int i = 0; i < ws_count && i < MAX_WORKSPACES; ++i)
+            if (ws_has_mark[i] || ws_has_audio[i])
+                printf("            %-12s%s%s\n", ws_list[i].name,
+                       ws_has_mark[i] ? " mark" : "",
+                       ws_has_audio[i] ? " sound" : "");
+        if (cfg.ws_audio && audio_fd < 0 && !audio_next)
+            printf("            (sound not asked for yet: '%s' runs on the "
+                   "next tick)\n", cfg.ws_audio_cmd);
+    }
+
     for (int i = 0; i < cfg.cell_count; ++i) {
         Cell *e = &cfg.cell[i];
         printf("cell %-10s iv=%-3d min_w=%-4d sep=%d  '%s'\n",
                e->name, e->interval, e->min_w, e->sep, e->out);
+        /* An invisible cell that still takes up room is almost always this:
+         * a codepoint the font does not have, drawn as a blank half-em. */
+        if (*e->out && !font_has_text(e->out)) {
+            printf("            !! the font cannot draw");
+            for (const char *p = e->out; *p;) {
+                unsigned cp = utf8_next(&p);
+                if (!cp) break;
+                if (cp != ' ' && !font_has_cp(cp)) printf(" U+%04X", cp);
+            }
+            printf(" — it comes out blank, with the width still spent\n");
+        }
 
         int mode = slim_mode(e);
         printf("            slim=%s", SLIM_NAME[mode]);
@@ -7780,6 +8082,8 @@ int main(int argc, char **argv)
         }
         if (status_read()) redraw = true;
         cells_tick();
+        ws_marks_update();
+        audio_tick();
         if (cells_read()) redraw = true;
         if (cells_dirty) { cells_dirty = false; redraw = true; }
         if (msg_read()) redraw = true;

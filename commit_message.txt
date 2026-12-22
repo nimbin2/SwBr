@@ -1,29 +1,26 @@
-swbr 0.16.0: an autofold button, a mixer click, and program= as a list
+swbr 0.17.1: glyphs the font does not have, and the grey rectangle they made
 
-Three small things, two of them config.
+A codepoint missing from both font and font_alt is drawn as a blank half-em:
+the width is spent, nothing appears. A cell with a bg= then looks like an
+empty rounded rectangle. Noto Sans Mono has no ♪ (U+266A), ⏸ (U+23F8) or ⏱
+(U+23F1), and Noto Sans has none of ▶ ● ○ ∞ either, so this was not one bug
+but three.
 
-- autofold=20 folds the bar again 20 s after it was opened, so a bar opened
-  for one glance does not stay out. It never folds while the pointer is on
-  it, and never on top of a message still being read: the clock restarts when
-  the pointer leaves or the message goes, so a battery warning is not cut
-  short. 0 is off.
-- source=autofold is the button for it — one glyph saying whether the timer
-  is armed, a click to toggle. on_text/off_text are its two faces; %i the
-  glyph, %r the seconds left, %s the timeout, %t on/off. The switch is a
-  runtime one, since the point is to turn it off while reading the bar, not
-  to edit a file; autofold_start=0 makes it start off.
-- Any buttonN= beginning with ':' is swbr's own rather than a shell command:
-  :fold, :unfold, :toggle, :autofold, :autofold on|off. The same words
-  already worked through the fifo, so a sway binding can send
-  `swbr --msg :autofold`; now a cell can carry one without a shell at all.
-- window source: program= takes a comma list, mpv,mpv-extended. The match
-  was already a substring, so a plain "mpv" found mpv-extended on its own —
-  the list is for saying it out loud and for two unrelated programs in one
-  cell. Split with strtok_r, because window_scan recurses.
-- config.advanced.example: volume.button1=foot -e pulsemixer opens the mixer
-  on a click, with the wpctl way of reading the level noted beside the ALSA
-  one (pipewire answers both); mpv.program names both binaries; the autoclose
-  cell sits at the right end of the bar.
+- The cmus icon is picked from a list now, first one the font can draw:
+  ⏸ falls back to ‖ (U+2016, present in every text font there is) and ▶ to ▸
+  then ">". A paused player was drawing nothing at all.
+- pick_glyph() does that for anyone; the autofold button uses it too.
+- config.advanced.example: cmus and cmusui get hide_empty=1, so the pair is
+  gone when cmus is not running instead of drawing two background boxes
+  around empty strings — the grey rounded rectangle. cmus.min_w 210 -> 160,
+  cmusui 38 -> 28. The cmusui.empty=♪ launcher is gone, since ♪ was the other
+  half of that rectangle; the comment says how to put it back with a
+  character the font has.
+- README: a section on this, with the --probe line that names it.
+
+Also: an unknown key now says which swbr rejected it. A config shipped with a
+newer swbr than the binary installed is otherwise silent — the keys simply do
+nothing, and ws_mark/ws_audio did exactly that.
 
 Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01SuAfijAAYjLpcVwhCq3AF4
